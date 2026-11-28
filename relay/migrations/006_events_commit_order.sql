@@ -19,6 +19,40 @@
 -- point, or it can deadlock against another event writer. Every current
 -- call site records its events as its final writes.
 
+-- Preconditions. The lock only orders allocation if allocation itself is a
+-- single global ascending counter that is already ahead of every stored seq.
+-- A per-session cache (CACHE > 1) hands out values that skip the lock's
+-- ordering; a sequence behind max(seq) would put new events behind cursors
+-- that consumers have already passed. Refuse to migrate rather than guess.
+do $$
+declare
+  seq_name text := pg_get_serial_sequence('events', 'seq');
+  s record;
+  max_seq bigint;
+  next_val bigint;
+begin
+  if seq_name is null then
+    raise exception 'events.seq has no owned sequence';
+  end if;
+  select * into s from pg_sequences
+   where format('%I.%I', schemaname, sequencename)::regclass = seq_name::regclass;
+  if s.increment_by <> 1 then
+    raise exception 'events seq increment is %, expected 1', s.increment_by;
+  end if;
+  if s.cache_size <> 1 then
+    raise exception 'events seq cache is %, expected 1', s.cache_size;
+  end if;
+  if s.cycle then
+    raise exception 'events seq cycles; expected no cycle';
+  end if;
+  select coalesce(max(seq), 0) into max_seq from events;
+  next_val := coalesce(s.last_value + 1, s.start_value);
+  if next_val <= max_seq then
+    raise exception 'events seq next value % is not above stored max %', next_val, max_seq;
+  end if;
+end;
+$$;
+
 create or replace function events_commit_order() returns trigger
 language plpgsql as $$
 begin
