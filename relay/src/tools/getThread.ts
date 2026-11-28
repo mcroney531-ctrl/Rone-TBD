@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { pool, withTransaction } from "../db.js";
+import { withTransaction } from "../db.js";
 import { recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 
@@ -25,9 +25,12 @@ export const resolveThreadSchema = z.object({
   decision_ref: decisionRefSchema.optional(),
 });
 
-async function receiptsFor(messageIds: string[]) {
+// Must run on the caller's transaction client, never pool.query: a request
+// that holds one pooled connection and waits for a second can deadlock the
+// whole pool once every connection is held by such a request.
+async function receiptsFor(client: import("pg").PoolClient, messageIds: string[]) {
   if (messageIds.length === 0) return [];
-  const result = await pool.query(
+  const result = await client.query(
     `select message_id, agent_id, state, updated_at
        from message_receipts
       where message_id = any($1::text[])`,
@@ -115,7 +118,7 @@ export async function getMessage(caller: AuthenticatedAgent, input: z.infer<type
 
     await markPulledForCaller(client, caller.agentId, [input.message_id]);
 
-    const receipts = await receiptsFor([input.message_id]);
+    const receipts = await receiptsFor(client, [input.message_id]);
     const m = messageResult.rows[0];
     return { ...m, seq: Number(m.seq), receipts };
   });
