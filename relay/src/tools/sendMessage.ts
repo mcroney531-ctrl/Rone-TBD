@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { withTransaction } from "../db.js";
 import { newId } from "../id.js";
-import { checkIdempotency, hashPayload } from "../idempotency.js";
+import { checkIdempotency, hashPayload, resolveConflictingKey } from "../idempotency.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 
@@ -80,11 +80,16 @@ export async function sendMessage(
 
     await ensureProject(client, projectId);
 
-    await client.query(
+    // The unique constraint is the arbiter, not the check above: two
+    // concurrent sends with the same key can both pass that check. The loser
+    // of the insert gets zero rows and replays the winner (or conflicts).
+    const inserted = await client.query(
       `insert into messages
          (message_id, idempotency_key, request_hash, project_id, thread_id,
           reply_to, from_agent_id, to_agent_id, broadcast, body)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       on conflict (from_agent_id, idempotency_key) do nothing
+       returning message_id`,
       [
         messageId,
         input.idempotency_key,
@@ -98,6 +103,16 @@ export async function sendMessage(
         JSON.stringify(input.body),
       ]
     );
+
+    if (inserted.rowCount === 0) {
+      const winner = await resolveConflictingKey(client, "messages", caller.agentId, input.idempotency_key, requestHash);
+      return {
+        message_id: winner.message_id as string,
+        thread_id: winner.thread_id as string,
+        seq: Number(winner.seq),
+        replayed: true,
+      };
+    }
 
     // Recipient audience is frozen at send time. For broadcast, that means
     // every currently-registered agent except the sender — future agents

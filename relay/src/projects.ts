@@ -16,6 +16,13 @@ export async function ensureProject(
   );
 }
 
+/**
+ * Appends to the events feed. Ordering is enforced by the events_commit_order
+ * trigger (migration 006), which takes a transaction-scoped advisory lock: from
+ * this call until commit, this transaction is the only event writer. Call it
+ * as the last write of a transaction; taking a new row lock after it can
+ * deadlock against another event writer.
+ */
 export async function recordEvent(
   client: PoolClient,
   projectId: string,

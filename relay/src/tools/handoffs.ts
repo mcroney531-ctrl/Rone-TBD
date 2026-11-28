@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { pool, withTransaction } from "../db.js";
-import { checkIdempotency, hashPayload } from "../idempotency.js";
+import { checkIdempotency, hashPayload, resolveConflictingKey } from "../idempotency.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 
@@ -58,6 +58,7 @@ export async function publishHandoff(
           important_context, unresolved_questions, files_refs, raw_transcript_ref,
           supersedes)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       on conflict (from_agent_id, idempotency_key) do nothing
        returning handoff_id`,
       [
         input.idempotency_key,
@@ -76,6 +77,12 @@ export async function publishHandoff(
         input.supersedes ?? null,
       ]
     );
+
+    if (result.rowCount === 0) {
+      // Lost a concurrent race on the same key; see sendMessage.
+      const winner = await resolveConflictingKey(client, "handoffs", caller.agentId, input.idempotency_key, requestHash);
+      return { handoff_id: winner.handoff_id, replayed: true };
+    }
 
     const handoffId = result.rows[0].handoff_id;
 
