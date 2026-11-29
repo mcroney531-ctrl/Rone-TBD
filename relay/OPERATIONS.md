@@ -22,7 +22,7 @@ Application backstops (`src/db.ts`): pool acquisition timeout 10 s, `lock_timeou
 The `get_message` pool-deadlock fix ships separately on `claude/relay-hotfix-get-message-pool` and doesn't need any of this.
 
 1. **Owner approval** for the deploy itself.
-2. **Production Postgres version.** Production runs **Postgres 18** (checked 2026-11-29). Local testing so far ran on Postgres 16, so run the rehearsal in item 4, plus `raceTest.ts`, on Postgres 18 (the staging environment) before deploying.
+2. **Production Postgres version.** Production runs **Postgres 18**. The suites now pass on Postgres 18.7 in staging (see "Staging validation" below). The production-copy rehearsal in item 4 is still required.
 3. **Sequence state.** In production, check `select increment_by, cache_size, cycle, last_value from pg_sequences where sequencename = 'events_seq_seq'` and `select max(seq) from events`. Migration 006 checks the same conditions and refuses if they fail. Look first so a refusal isn't a surprise.
 4. **Rehearsal.** Restore a copy of production into a throwaway database. Run `npm run migrate`, then `raceTest.ts`, `poolSaturationTest.ts` and the three contract tests against it.
 5. **Order.** Railway's start command is `npm run migrate && npm start`, so 006 runs automatically when the new deployment starts, before it serves traffic. The new code needs no schema change to run, but the commit-order guarantee only exists once 006 is applied.
@@ -38,7 +38,20 @@ R6 adds the project boundary for restricted agents (migration 007, `src/authz.ts
 1. **Owner approval** for the deploy itself, and **dual independent review** of R6 first: it is the primary authorization boundary. Deploying R6 changes nothing for existing identities: every current agent stays `scope = 'all'`, the column's default.
 2. **Rolling back past R6 removes the boundary.** Schema compatibility is not security: pre-R6 code runs fine on a 007 database, but it ignores `agents.scope` and `agent_project_access`, so every restricted agent becomes unrestricted the moment it serves traffic. Once any restricted credential exists (bearer token or OAuth grant), **disable those credentials before rolling back to code that doesn't enforce R6**: revoke the bearer credentials (`update agent_credentials set revoked_at = now() where agent_id in (select agent_id from agents where scope = 'restricted')`) and turn off OAuth (`OAUTH_ENABLED=false`, then revoke its grants). Re-enable them only after R6 enforcement is back.
 3. **007 is additive only:** one column with a default, one new table and an index. It doesn't rewrite `events` or take long locks on hot tables. Previously deployed code ignores both, so a rollback of the application leaves a working pair. Working, not secure: see item 2. Verified on 2026-11-29: the pre-R6 server at `08f13d7` served the full R6 test run against a database migrated through 007.
-4. **Tests, on Postgres 18 (staging) before production:** `r6Test.ts` (63 checks), the three contract tests, `raceTest.ts` and `poolSaturationTest.ts`. All pass on Postgres 16 locally as of 2026-11-29.
+4. **Tests, on Postgres 18 (staging) before production:** `r6Test.ts` (63 checks), the three contract tests, `raceTest.ts` and `poolSaturationTest.ts`. Done on 2026-11-29; see "Staging validation" below.
 5. **Access changes** go through `npm run set-project-access` with database access. There is no HTTP endpoint for it. Grants never create projects, and a change applies to the agent's next request, because access is checked on every call and never cached in a token or session.
 6. **Errors restricted agents see:** `not_found` for anything outside their projects, whether it exists or not; `tool_not_permitted` for tools their level doesn't allow; `recipient_not_permitted` when a message names a restricted recipient without participate access on that project, for any sender.
 7. **Historical delivery grants nothing.** A receipt created while an agent had access stays in the database after access is removed, but `get_inbox`, `get_message`, `get_thread` and `ack_message` stop showing or changing it. That's tested.
+
+## Staging validation (Postgres 18)
+
+Staging is the separate Railway project `agent-relay-staging`: its own Postgres 18.7, relay and domain, with no shared variables or data. `ops/staging-suite.sh` runs inside it as the `suite-runner` service, pinned to one commit. Each run creates a throwaway database on the staging server, migrates it from empty, starts the relay locally, generates in-memory test tokens (never logged), runs every suite present at that commit, then drops the database and exits. It refuses to run outside the staging project or against any host other than `postgres.railway.internal`.
+
+| Date | Commit | Server | Migrations | acceptance | testNewTools | concurrency | raceTest | poolSaturation | r6Test |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-11-29 | `08f13d7` (R4/R5) | PG 18.7 | 001–006 from empty | 10/10 | 17/17 | 5/5 | 23/23 | 5/5 | not at this commit |
+| 2026-11-29 | `18b659e` (R6) | PG 18.7 | 001–007 from empty | 10/10 | 17/17 | 5/5 | 23/23 | 5/5 | 63/63 |
+
+Upgrade rehearsal: the staging relay was moved from `196b2b3` (the code production runs) to `18b659e` on a database already at 005. It applied 006 and 007 in about 50 ms and passed its health check.
+
+Staging identities (staging only, never used in production): `stg-claude-a` and `stg-claude-b` (unrestricted, one bearer credential each), and `stg-gpt` (restricted, kind `gpt`, no credential yet, `participate` on project `fs-staging`). Tokens were generated outside Railway, and only their SHA-256 hashes were sent to staging. Before inserting anything, the seed step checked the target: the staging project, server version 18, database `railway`, 7 migrations, no existing agents.
