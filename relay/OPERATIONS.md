@@ -51,6 +51,7 @@ Staging is the separate Railway project `agent-relay-staging`: its own Postgres 
 |---|---|---|---|---|---|---|---|---|---|
 | 2026-11-29 | `08f13d7` (R4/R5) | PG 18.7 | 001–006 from empty | 10/10 | 17/17 | 5/5 | 23/23 | 5/5 | not at this commit |
 | 2026-11-29 | `18b659e` (R6) | PG 18.7 | 001–007 from empty | 10/10 | 17/17 | 5/5 | 23/23 | 5/5 | 63/63 |
+| 2026-11-29 | `81a9d33` (OAuth) | PG 18.7 | 001–008 from empty | 10/10 | 17/17 | 5/5 | 23/23 | 5/5 | 63/63 |
 
 Upgrade rehearsal: the staging relay was moved from `196b2b3` (the code production runs) to `18b659e` on a database already at 005. It applied 006 and 007 in about 50 ms and passed its health check. That shows the upgrade path works on Postgres 18. It doesn't show how the migrations behave on production's data volume and history: staging had almost no rows. **The rehearsal against a restored copy of production (R4/R5 checklist item 4) is still an open deployment gate.**
 
@@ -100,4 +101,8 @@ Off unless `OAUTH_ENABLED=true`. With it off, `/authorize`, `/token`, `/register
 - Rolling back to code without OAuth disables OAuth logins, but restricted bearer credentials are unaffected.
 - Rolling back past R6 is a different matter: first revoke OAuth grants (`npm run oauth-grants revoke-all`) and turn the flag off, as the R6 checklist says.
 
-**Not yet done:** the live ChatGPT validation on staging (needs the flag on there, which is a separate approval), dual independent review of this branch, and the production-data migration rehearsal.
+**OAuth suite on Postgres 18:** `test/oauthTest.mjs` passed 117/117 at `289d590` on staging's PG 18.7, run by the `browser-suite-runner` service (`ops/Dockerfile.browser-suite`, Chromium with a virtual passkey). Concurrent-refresh outcome: one winner, and the grant is ended under `strict`.
+
+**Staging:** OAuth enabled on 2026-11-29 for `stg-gpt`, `OAUTH_REFRESH_REUSE=strict`, fault injection disarmed (`STAGING_FAULT_DROP_SEND_RESPONSES=0`).
+
+**Not yet done:** the live ChatGPT validation on staging, dual independent review of this branch, and the production-data migration rehearsal.
