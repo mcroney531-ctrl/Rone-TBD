@@ -1,0 +1,9 @@
+# Browser-capable staging suite runner: the OAuth acceptance test needs Chromium.
+# Build context is relay/. Used only by the temporary staging `browser-suite-runner` service.
+FROM mcr.microsoft.com/playwright:v1.63.0-noble
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build && npm install --no-save playwright@1.63.0
+CMD ["bash", "ops/browser-suite.sh"]

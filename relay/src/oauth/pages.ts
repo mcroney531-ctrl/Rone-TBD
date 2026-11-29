@@ -43,22 +43,58 @@ async function get(o) {
 const run = (fn) => async (e) => { e && e.preventDefault(); try { await fn(); } catch (err) { say(err.message || String(err), true); } };
 
 if (page === "enroll") {
-  app.innerHTML = '<div class="card"><p class="mut">Enter the one-time code from the enrollment CLI. It works once and expires after 15 minutes.</p>' +
-    '<label>Code<input id="code" autocomplete="one-time-code"></label><label>Name for this passkey<input id="label" placeholder="e.g. phone"></label>' +
-    '<button class="primary" id="go">Create passkey</button></div>';
-  document.getElementById("go").onclick = run(async () => {
-    const code = document.getElementById("code").value.trim(), label = document.getElementById("label").value.trim();
-    const response = await create(await api("/enroll/options", { code }));
-    const r = await api("/enroll/verify", { code, label, response });
-    say(r.purpose === "recover" ? "Passkey enrolled. All previous passkeys were revoked." : "Passkey enrolled.");
-    app.innerHTML = '<p><a href="/owner/">Go to the owner page</a></p>';
-  });
+  // The one-time code is generated here and never leaves this browser tab. Only its SHA-256 hash is shared,
+  // and the operator installs that hash with the CLI. Codes minted locally by the CLI can be typed in instead.
+  const KEY = "relay-enroll-code";
+  const store = { get: () => { try { return sessionStorage.getItem(KEY); } catch { return null; } }, set: (v) => { try { v ? sessionStorage.setItem(KEY, v) : sessionStorage.removeItem(KEY); } catch {} } };
+  const hex = async (s) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))), (b) => b.toString(16).padStart(2, "0")).join("");
+  const render = async () => {
+    const code = store.get();
+    app.innerHTML = code
+      ? '<div class="card"><p>Send this hash to the operator. It is not a secret: it can\'t be used to enroll anything.</p><p><code id="hash"></code></p>' +
+        '<button id="copy">Copy hash</button><p class="mut">Keep this tab open. Once the operator confirms the hash is installed, you have 15 minutes to create the passkey.</p></div>' +
+        '<div class="card"><label>Name for this passkey<input id="label" placeholder="e.g. phone"></label><button class="primary" id="go">Create passkey</button>' +
+        '<button id="discard">Discard code</button></div>'
+      : '<div class="card"><p>Generate a one-time enrollment code on this device. The code stays in this browser tab; you only share its hash.</p>' +
+        '<button class="primary" id="gen">Generate code</button></div>' +
+        '<div class="card"><p class="mut">Or enter a code minted locally with <code>npm run owner-code</code>.</p><label>Code<input id="code" autocomplete="one-time-code"></label>' +
+        '<label>Name for this passkey<input id="label" placeholder="e.g. phone"></label><button id="go">Create passkey</button></div>';
+    if (code) {
+      document.getElementById("hash").textContent = await hex(code);
+      document.getElementById("copy").onclick = run(async () => { await navigator.clipboard.writeText(document.getElementById("hash").textContent); say("Hash copied."); });
+      document.getElementById("discard").onclick = run(async () => { store.set(null); say(""); render(); });
+    } else {
+      document.getElementById("gen").onclick = run(async () => {
+        const b = crypto.getRandomValues(new Uint8Array(16));
+        store.set(btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""));
+        render();
+      });
+    }
+    document.getElementById("go").onclick = run(async () => {
+      const typed = document.getElementById("code"), c = code || (typed && typed.value.trim());
+      if (!c) throw new Error("no code");
+      const label = document.getElementById("label").value.trim();
+      const response = await create(await api("/enroll/options", { code: c }));
+      const r = await api("/enroll/verify", { code: c, label, response });
+      store.set(null);
+      say(r.purpose === "recover" ? "Passkey enrolled. All previous passkeys were revoked." : "Passkey enrolled.");
+      app.innerHTML = '<p><a href="/owner/">Go to the owner page</a></p>';
+    });
+  };
+  render();
 }
 
 if (page === "consent") {
   const request = new URLSearchParams(location.search).get("request") || "";
   (async () => {
     let d; try { d = await api("/consent/details?request=" + encodeURIComponent(request)); } catch (e) { say("This request has expired or was already used. Start again from ChatGPT.", true); return; }
+    if (!d.signed_in) {
+      app.innerHTML = '<div class="card"><p><b>' + esc(d.client_name) + '</b> is asking to connect to the Relay.</p><p class="mut">Returns to: ' + esc(d.redirect_host) +
+        '</p><p class="mut">Sign in as the owner to see what it would get access to.</p></div><button class="primary" id="in">Sign in with passkey</button><button id="no">Deny</button>';
+      document.getElementById("in").onclick = run(async () => { await api("/login/verify", { response: await get(await api("/login/options", {})) }); location.reload(); });
+      document.getElementById("no").onclick = run(async () => { const r = await api("/consent/deny", { request }); location.href = r.redirect; });
+      return;
+    }
     const canWrite = d.requested_scopes.includes("relay.write");
     app.innerHTML = '<div class="card"><p><b>' + esc(d.client_name) + '</b> wants to connect to the Relay as <code>' + esc(d.agent_id) + '</code>.</p>' +
       '<p class="mut">Returns to: ' + esc(d.redirect_host) + '</p><p class="mut">Projects this identity can reach: ' +

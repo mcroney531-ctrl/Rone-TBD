@@ -13,6 +13,14 @@ app.set("trust proxy", 1);
 app.use(express.json());
 app.use("/admin", adminRouter);
 
+// Staging-only fault injection for the ambiguous-write test: drop the response to the next N OAuth
+// send_message calls after they commit, so the client sees a failure for a write that happened.
+// Inert unless RELAY_ENVIRONMENT=staging. Logs only that a drop happened, never content or tokens.
+let stagingDropsLeft =
+  process.env.RELAY_ENVIRONMENT === "staging" ? Math.max(0, Math.floor(Number(process.env.STAGING_FAULT_DROP_SEND_RESPONSES ?? 0)) || 0) : 0;
+const callsTool = (body: unknown, name: string) =>
+  (Array.isArray(body) ? body : [body]).some((m: any) => m?.method === "tools/call" && m?.params?.name === name);
+
 const oauthCfg = loadOAuthConfig();
 let oauth: OAuthFrontDoor | null = null;
 if (oauthCfg.enabled) {
@@ -48,6 +56,13 @@ app.post("/mcp", async (req, res) => {
     return;
   }
   if (oauth && oauth.rejectInsufficientScope(caller, req.body, res)) return;
+  if (stagingDropsLeft > 0 && caller.grantId && callsTool(req.body, "send_message")) {
+    stagingDropsLeft -= 1;
+    console.log(`staging fault: dropping the response to an OAuth send_message after commit (${stagingDropsLeft} left)`);
+    const drop = () => { req.socket.destroy(); return res; };
+    const r = res as any;
+    r.writeHead = () => res; r.flushHeaders = () => {}; r.write = () => { drop(); return true; }; r.end = drop;
+  }
 
   const server = buildMcpServer(caller, oauth && caller.grantId ? { onToolSuccess: oauth.onToolSuccess(caller, req) } : {});
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

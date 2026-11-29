@@ -242,19 +242,22 @@ export function ownerRouter(cfg: OAuthConfig): Router {
 
   r.get("/consent/details", wrap(async (req, res) => {
     const p = await pending(String(req.query.request ?? ""));
-    const projects = await pool.query(
-      `select project_id, access from agent_project_access where agent_id = $1 order by project_id`, [cfg.agentId]
-    );
-    res.json({
+    const basic = {
       client_name: p.client_name ?? "(unnamed client)",
       redirect_host: new URL(p.redirect_uri).host,
       requested_scopes: p.scopes,
-      agent_id: cfg.agentId,
-      projects: projects.rows,
-    });
+    };
+    // Which identity and projects are at stake is shown only to the signed-in owner.
+    if (!(await sessionValid(req))) { res.json({ ...basic, signed_in: false }); return; }
+    const projects = await pool.query(
+      `select project_id, access from agent_project_access where agent_id = $1 order by project_id`, [cfg.agentId]
+    );
+    res.json({ ...basic, signed_in: true, agent_id: cfg.agentId, projects: projects.rows });
   }));
 
   r.post("/consent/options", wrap(async (req, res) => {
+    // Approval needs both: a signed-in owner who has seen the details, and a fresh assertion bound to this request.
+    await requireSession(req);
     const requestId = String(req.body?.request ?? "");
     const level = String(req.body?.level ?? "");
     const p = await pending(requestId);
@@ -270,6 +273,7 @@ export function ownerRouter(cfg: OAuthConfig): Router {
   }));
 
   r.post("/consent/approve", wrap(async (req, res) => {
+    await requireSession(req);
     const requestId = String(req.body?.request ?? "");
     const level = String(req.body?.level ?? "");
     const response = req.body?.response;

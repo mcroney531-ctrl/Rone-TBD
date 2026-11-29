@@ -50,7 +50,8 @@ function startServer(extraEnv = {}, port = PORT) {
   const child = spawn(process.execPath, ["dist/index.js"], {
     cwd: ROOT,
     env: { ...process.env, PORT: String(port), DATABASE_URL: DB, OAUTH_ENABLED: "true", OAUTH_BASE_URL: `http://localhost:${port}`, OAUTH_AGENT_ID: GPT,
-      OAUTH_ALLOW_LOOPBACK_REDIRECTS: "1", OAUTH_FINGERPRINT_KEY: "test-fingerprint-key-0123456789abcdef", OAUTH_OWNER_RATE_LIMIT: "5000", ...extraEnv },
+      OAUTH_ALLOW_LOOPBACK_REDIRECTS: "1", OAUTH_FINGERPRINT_KEY: "test-fingerprint-key-0123456789abcdef", OAUTH_OWNER_RATE_LIMIT: "5000",
+      RELAY_ENVIRONMENT: "test", STAGING_FAULT_DROP_SEND_RESPONSES: "1", ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
   });
   children.add(child);
@@ -126,7 +127,8 @@ async function authorize(client, { scope = "relay.read relay.write", level = "pa
     await page.goto(u.href);
     if (!page.url().includes("/owner/consent")) return; // error redirect straight back to the client
     keep(new URL(page.url()).searchParams.get("request"));
-    await page.waitForSelector("#ok");
+    await page.waitForSelector("#ok, #in");
+    if (await page.isVisible("#in")) { await page.click("#in"); await page.waitForSelector("#ok"); }
     await page.check(`input[value=${level}]`);
     await page.click("#ok");
   });
@@ -190,15 +192,25 @@ async function main() {
     const u = `${BASE}/authorize?` + form({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", scope: "relay.read", state: "s" });
     await page.goto(u);
     const req = keep(new URL(page.url()).searchParams.get("request"));
-    const opt = await fetch(`${BASE}/owner/consent/options`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "observe" }) });
-    check(opt.status === 409, "before enrollment, consent can't even start (no passkey enrolled)", opt.status);
+    const lo = await fetch(`${BASE}/owner/login/options`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    check(lo.status === 409, "before enrollment, nobody can sign in, so nobody can approve (no passkey enrolled)", lo.status);
+    const det = await (await fetch(`${BASE}/owner/consent/details?request=${encodeURIComponent(req)}`)).json();
+    check(det.signed_in === false && !("projects" in det) && !("agent_id" in det) && !JSON.stringify(det).includes(P) && !JSON.stringify(det).includes(GPT),
+      "consent details before owner sign-in show no identity or project names", det);
   }
 
   // ---------- enrollment ----------
-  const mint = async (purpose) => {
-    const out = await new Promise((resolve) => { let o = ""; const c = spawn(process.execPath, ["dist/scripts/ownerCode.js", purpose], { cwd: ROOT, env: { ...process.env, DATABASE_URL: DB } }); c.stdout.on("data", (d) => (o += d)); c.on("exit", () => resolve(o)); });
-    return keep(/code \(valid 15 minutes, single use\): (\S+)/.exec(out)?.[1]);
-  };
+  const cli = (args, env = {}) => new Promise((resolve) => { let o = ""; const c = spawn(process.execPath, args, { cwd: ROOT, env: { ...process.env, DATABASE_URL: DB, ...env } });
+    c.stdout.on("data", (d) => (o += d)); c.stderr.on("data", (d) => (o += d)); c.on("exit", (code) => resolve({ code, out: o })); });
+  const sha = (v) => createHash("sha256").update(v).digest("hex");
+  // Codes are generated where the owner is and only their hash is installed, as in production use.
+  const mint = async (purpose) => { const code = keep(randomBytes(16).toString("base64url")); const r = await cli(["dist/scripts/ownerCode.js", purpose, "--hash", sha(code)]); if (r.code !== 0) throw new Error(r.out); return code; };
+  {
+    const r = await cli(["dist/scripts/ownerCode.js", "enroll"], { RAILWAY_ENVIRONMENT: "staging" });
+    check(r.code !== 0 && !/code \(valid/.test(r.out), "on Railway, the CLI refuses to print a plaintext enrollment code", r.code);
+    const bad = await cli(["dist/scripts/ownerCode.js", "enroll", "--hash", "nothex"]);
+    check(bad.code !== 0, "CLI rejects a malformed hash");
+  }
   // Concurrent use of one code: two valid registrations race; exactly one may win.
   {
     const temp = await newAuthenticator();
@@ -218,10 +230,16 @@ async function main() {
     await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: temp });
   }
   authenticatorId = await newAuthenticator();
-  const enrollCode = await mint("enroll");
-  check(!!enrollCode, "CLI mints a one-time enrollment code");
   await page.goto(`${BASE}/owner/enroll`);
-  await page.fill("#code", enrollCode); await page.fill("#label", "virtual-1"); await page.click("#go");
+  await page.click("#gen");
+  await page.waitForSelector("#hash");
+  await page.waitForFunction(() => /^[0-9a-f]{64}$/.test(document.getElementById("hash").textContent));
+  const shownHash = await page.textContent("#hash");
+  const enrollCode = keep(await page.evaluate(() => sessionStorage.getItem("relay-enroll-code")));
+  check(shownHash === sha(enrollCode), "enroll page generates the code locally and shows only its SHA-256");
+  const installed = await cli(["dist/scripts/ownerCode.js", "enroll", "--hash", shownHash]);
+  check(installed.code === 0 && !installed.out.includes(enrollCode), "CLI installs the hash; the plaintext never reaches it", installed.code);
+  await page.fill("#label", "virtual-1"); await page.click("#go");
   await page.waitForFunction(() => /enrolled/i.test(document.getElementById("msg").textContent), null, { timeout: 10000 }).catch(() => {});
   check(/Passkey enrolled/.test(await page.textContent("#msg")), "passkey enrolled with the one-time code");
   const reuse = await page.evaluate(async (code) => (await fetch("/owner/enroll/options", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) })).status, enrollCode);
@@ -232,24 +250,37 @@ async function main() {
   check(expiredStatus === 403, "expired enrollment code refused", expiredStatus);
 
 
+  // ---------- owner sign-in ----------
+  await page.goto(`${BASE}/owner/`);
+  await page.click("#in");
+  await page.waitForSelector("text=Connections", { timeout: 10000 }).catch(() => {});
+  check(await page.isVisible("text=Connections"), "owner signs in with a passkey");
+  const sessionCookie = (await context.cookies()).find((c) => c.name === "relay_owner");
+  keep(sessionCookie?.value);
+  const OWNER = { "content-type": "application/json", "x-relay-owner": "1", cookie: `relay_owner=${sessionCookie?.value}` };
+
   // ---------- consent cannot be forged or replayed ----------
   {
     const { challenge } = pkce();
     await page.goto(`${BASE}/authorize?` + form({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", scope: "relay.read relay.write", state: "forge" }));
     const req = keep(new URL(page.url()).searchParams.get("request"));
     const fake = { id: "AAAA", rawId: "AAAA", type: "public-key", response: { clientDataJSON: Buffer.from(JSON.stringify({ challenge: "made-up", type: "webauthn.get", origin: BASE })).toString("base64url"), authenticatorData: "AAAA", signature: "AAAA" }, clientExtensionResults: {} };
-    const forged = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "participate", response: fake }) });
-    check(forged.status >= 400 && forged.status < 500, "unauthenticated consent submission refused", forged.status);
-    const noResp = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "participate" }) });
-    check(noResp.status === 400, "consent without any passkey response refused", noResp.status);
-    // The realistic attack: get a genuine challenge from the (unauthenticated) options endpoint, then forge the assertion.
+    const forged = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json", "x-relay-owner": "1" }, body: JSON.stringify({ request: req, level: "participate", response: fake }) });
+    check(forged.status === 401, "consent submission without an owner session refused", forged.status);
+    const noSessOpts = await fetch(`${BASE}/owner/consent/options`, { method: "POST", headers: { "content-type": "application/json", "x-relay-owner": "1" }, body: JSON.stringify({ request: req, level: "participate" }) });
+    check(noSessOpts.status === 401, "a consent challenge can't even be requested without an owner session", noSessOpts.status);
+    const detIn = await (await fetch(`${BASE}/owner/consent/details?request=${encodeURIComponent(req)}`, { headers: OWNER })).json();
+    check(detIn.signed_in === true && detIn.agent_id === GPT && detIn.projects.some((x) => x.project_id === P), "signed-in owner sees the identity and projects before approving");
+    const noResp = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: OWNER, body: JSON.stringify({ request: req, level: "participate" }) });
+    check(noResp.status === 400, "consent without any passkey response refused, even with a session", noResp.status);
+    // A stolen owner session alone isn't enough: with a genuine challenge, the assertion must still verify.
     for (const [label, useRealId] of [["unknown key", false], ["the owner's real credential ID, bad signature", true]]) {
-      const o = await (await fetch(`${BASE}/owner/consent/options`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "participate" }) })).json();
+      const o = await (await fetch(`${BASE}/owner/consent/options`, { method: "POST", headers: OWNER, body: JSON.stringify({ request: req, level: "participate" }) })).json();
       const id = useRealId ? o.allowCredentials[0].id : "AAAA";
       const forgedReal = { id, rawId: id, type: "public-key", clientExtensionResults: {}, response: {
         clientDataJSON: Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: o.challenge, origin: BASE, crossOrigin: false })).toString("base64url"),
         authenticatorData: Buffer.alloc(37, 1).toString("base64url"), signature: Buffer.alloc(64, 2).toString("base64url") } };
-      const r = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "participate", response: forgedReal }) });
+      const r = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: OWNER, body: JSON.stringify({ request: req, level: "participate", response: forgedReal }) });
       check(r.status === 403, `consent with a genuine challenge but a forged assertion (${label}) refused`, r.status);
     }
     const codes = await db.query(`select count(*)::int n from oauth_codes`);
@@ -258,8 +289,9 @@ async function main() {
     // A real approval, captured, then replayed.
     let approveBody;
     page.on("request", (r) => { if (r.url().endsWith("/owner/consent/approve")) approveBody = r.postData(); });
+    await page.goto(page.url().includes("/owner/consent") ? page.url() : `${BASE}/owner/consent?request=${encodeURIComponent(req)}`);
     await captureCallback(async () => { await page.waitForSelector("#ok"); await page.check("input[value=observe]"); await page.click("#ok"); });
-    const replay = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: approveBody });
+    const replay = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: OWNER, body: approveBody });
     check(replay.status >= 400, "replayed consent approval refused", replay.status);
     // A challenge issued for observe can't approve participate.
     const { challenge: c2 } = pkce();
@@ -446,9 +478,8 @@ async function main() {
   const ownerNoSession = await fetch(`${BASE}/owner/api/grants`, { headers: { "x-relay-owner": "1" } });
   check(ownerNoSession.status === 401, "owner API without a passkey session: 401", ownerNoSession.status);
   await page.goto(`${BASE}/owner/`);
-  await page.click("#in");
   await page.waitForSelector("text=Connections", { timeout: 10000 }).catch(() => {});
-  check(await page.isVisible("text=Connections"), "owner signs in to the owner page with a passkey");
+  check(await page.isVisible("text=Connections"), "owner page lists connections for the signed-in owner");
   const noHeader = await page.evaluate(async () => (await fetch("/owner/api/grants/revoke-all", { method: "POST" })).status);
   check(noHeader === 403, "owner write without the same-origin header refused (CSRF guard)", noHeader);
   const live = await login(client);
@@ -498,8 +529,28 @@ async function main() {
   // ---------- flag off ----------
   const survivor = await login(client);
   check((await tool(survivor.access_token, "whoami", {})).http === 200, "a live grant works just before the flag is turned off");
+  check(!serverLog.includes("staging fault"), "fault injection is inert outside RELAY_ENVIRONMENT=staging, even when armed");
   srv.child.kill();
   await srv.done;
+
+  // ---------- ambiguous write (staging fault injection) ----------
+  {
+    const fsrv = startServer({ RELAY_ENVIRONMENT: "staging", STAGING_FAULT_DROP_SEND_RESPONSES: "1" });
+    check(await fsrv.ready, "server starts with one dropped send_message response armed");
+    const key = k();
+    const args = { project_id: P, to_agent_id: A, body: { t: "ambiguous" }, idempotency_key: key };
+    let first; try { first = await tool(survivor.access_token, "send_message", args); } catch (e) { first = { dropped: true }; }
+    const rows = async () => (await db.query(`select message_id from messages where idempotency_key = $1 and from_agent_id = $2`, [key, GPT])).rows;
+    const afterDrop = await rows();
+    check(first.dropped === true && afterDrop.length === 1, "dropped response: the client sees a failure, but the write committed", { first, rows: afterDrop.length });
+    const retry = await tool(survivor.access_token, "send_message", args);
+    check(retry.ok && retry.data.replayed === true && retry.data.message_id === afterDrop[0].message_id && (await rows()).length === 1, "retry with the same key replays the original, no duplicate");
+    const next = await tool(survivor.access_token, "send_message", { ...args, idempotency_key: k() });
+    check(next.ok && next.data.replayed === false, "only the armed number of responses is dropped");
+    check((serverLog.match(/staging fault: dropping/g) ?? []).length === 1, "the drop is logged once, without content");
+    fsrv.child.kill(); await fsrv.done;
+  }
+
   const off = startServer({ OAUTH_ENABLED: "" });
   check(await off.ready, "server starts with OAuth disabled");
   const offMeta = await fetch(`${BASE}/.well-known/oauth-authorization-server`);
