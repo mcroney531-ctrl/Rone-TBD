@@ -23,12 +23,13 @@ export async function checkIdempotency(
   idColumn: string,
   agentId: string,
   idempotencyKey: string,
-  requestHash: string
+  requestHash: string,
+  /** Messages: keys are unique per (agent, project) since migration 009. Handoffs: per agent. */
+  projectId?: string
 ): Promise<Record<string, unknown> | null> {
-  const result = await client.query(
-    `select * from ${table} where from_agent_id = $1 and idempotency_key = $2`,
-    [agentId, idempotencyKey]
-  );
+  const result = projectId === undefined
+    ? await client.query(`select * from ${table} where from_agent_id = $1 and idempotency_key = $2`, [agentId, idempotencyKey])
+    : await client.query(`select * from ${table} where from_agent_id = $1 and idempotency_key = $2 and project_id = $3`, [agentId, idempotencyKey, projectId]);
   if (result.rowCount === 0) {
     return null;
   }
@@ -55,13 +56,13 @@ export async function resolveConflictingKey(
   table: "messages" | "handoffs",
   agentId: string,
   idempotencyKey: string,
-  requestHash: string
+  requestHash: string,
+  projectId?: string
 ): Promise<Record<string, unknown>> {
   await assertReadCommitted(client);
-  const result = await client.query(
-    `select * from ${table} where from_agent_id = $1 and idempotency_key = $2`,
-    [agentId, idempotencyKey]
-  );
+  const result = projectId === undefined
+    ? await client.query(`select * from ${table} where from_agent_id = $1 and idempotency_key = $2`, [agentId, idempotencyKey])
+    : await client.query(`select * from ${table} where from_agent_id = $1 and idempotency_key = $2 and project_id = $3`, [agentId, idempotencyKey, projectId]);
   if (result.rowCount === 0) {
     // Unreachable under READ COMMITTED: DO NOTHING only skips a committed or
     // still-open conflicting row, and we waited for the open one to finish.

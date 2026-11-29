@@ -40,7 +40,7 @@ setTimeout(() => {
 const run = Math.random().toString(36).slice(2, 8);
 const A = `race-a-${run}`;
 const B = `race-b-${run}`;
-const caller = (agentId: string): AuthenticatedAgent => ({ agentId, displayName: agentId, kind: "other", credentialId: "race-test" });
+const caller = (agentId: string): AuthenticatedAgent => ({ agentId, displayName: agentId, kind: "other", credentialId: "race-test", scope: "all" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let failures = 0;
@@ -74,19 +74,25 @@ async function rawClient(): Promise<Client> {
   return c;
 }
 
-/** Waits until at least `n` other backends are blocked on a lock (heavyweight or advisory). */
-async function waitForLockWaiters(n: number, timeoutMs = 10_000): Promise<boolean> {
+/**
+ * Waits until some backend is blocked *by this specific holder* (its pid appears in
+ * that backend's pg_blocking_pids). Unrelated lock waiters elsewhere in the database
+ * can't satisfy it, so a pass means the intended contender reached the conflict.
+ */
+async function waitForBlockedBy(holderPid: number, timeoutMs = 10_000): Promise<boolean> {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
     const r = await pool.query(
       `select count(*)::int n from pg_stat_activity
-        where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()`
+        where datname = current_database() and pid <> pg_backend_pid() and $1 = any(pg_blocking_pids(pid))`,
+      [holderPid]
     );
-    if (r.rows[0].n >= n) return true;
+    if (r.rows[0].n >= 1) return true;
     await sleep(10);
   }
   return false;
 }
+const pidOf = async (c: Client) => (await c.query("select pg_backend_pid() as p")).rows[0].p as number;
 
 async function setup() {
   await pool.query(
@@ -99,7 +105,7 @@ async function setup() {
 
 // ---------- R4: idempotency ----------
 
-type Held = { client: Client; commit: () => Promise<void> };
+type Held = { client: Client; pid: number; commit: () => Promise<void> };
 
 /** Holds an uncommitted same-key row open on its own connection. */
 async function holdMessage(input: { project_id: string; to_agent_id: string; body: Record<string, unknown>; idempotency_key: string }, id: string): Promise<Held> {
@@ -112,7 +118,7 @@ async function holdMessage(input: { project_id: string; to_agent_id: string; bod
   );
   await c.query(`insert into message_receipts (message_id, agent_id) values ($1, $2)`, [id, input.to_agent_id]);
   await c.query(`insert into events (project_id, actor_agent_id, kind, payload) values ($1, $2, 'message.sent', $3)`, [input.project_id, A, JSON.stringify({ message_id: id })]);
-  return { client: c, commit: async () => { await c.query("commit"); await c.end(); } };
+  return { client: c, pid: await pidOf(c), commit: async () => { await c.query("commit"); await c.end(); } };
 }
 
 async function holdHandoff(input: { project_id: string; objective: string; idempotency_key: string }, id: string): Promise<Held> {
@@ -124,7 +130,7 @@ async function holdHandoff(input: { project_id: string; objective: string; idemp
     [id, input.idempotency_key, hashPayload(input), input.project_id, A, input.objective]
   );
   await c.query(`insert into events (project_id, actor_agent_id, kind, payload) values ($1, $2, 'handoff.published', $3)`, [input.project_id, A, JSON.stringify({ handoff_id: id })]);
-  return { client: c, commit: async () => { await c.query("commit"); await c.end(); } };
+  return { client: c, pid: await pidOf(c), commit: async () => { await c.query("commit"); await c.end(); } };
 }
 
 /**
@@ -139,7 +145,7 @@ async function r4HeldMessage(samePayload: boolean) {
   const key = `k-held-m-${samePayload}-${run}`;
   const held = await holdMessage({ project_id: project, to_agent_id: B, body: { text: "claim" }, idempotency_key: key }, `held-m-${samePayload}-${run}`);
   const contender = settle([sendMessage(caller(A), { project_id: project, to_agent_id: B, body: { text: samePayload ? "claim" : "other" }, idempotency_key: key })]);
-  const blocked = await waitForLockWaiters(1);
+  const blocked = await waitForBlockedBy(held.pid);
   check(blocked, `${label}: contender observed blocked on the competitor (interleaving forced)`);
   await held.commit();
   const { values, errors } = await deadline(label, contender);
@@ -164,7 +170,7 @@ async function r4HeldHandoff(samePayload: boolean) {
   const key = `k-held-h-${samePayload}-${run}`;
   const held = await holdHandoff({ project_id: project, objective: "claim", idempotency_key: key }, `held-h-${samePayload}-${run}`);
   const contender = settle([publishHandoff(caller(A), { project_id: project, objective: samePayload ? "claim" : "other", idempotency_key: key })]);
-  const blocked = await waitForLockWaiters(1);
+  const blocked = await waitForBlockedBy(held.pid);
   check(blocked, `${label}: contender observed blocked on the competitor (interleaving forced)`);
   await held.commit();
   const { values, errors } = await deadline(label, contender);
@@ -223,10 +229,11 @@ async function r5OrderedCommit(raw: boolean) {
     await recordEvent(w1 as unknown as import("pg").PoolClient, project, A, "w1", {});
   }
 
+  const w1Pid = await pidOf(w1);
   const w2 = withTransaction((c) => recordEvent(c, project, A, "w2", {}));
-  // Either W2 blocks (fixed) or it commits right away (pre-fix).
+  // Either W2 blocks on W1 specifically (fixed) or it commits right away (pre-fix).
   const w2Blocked = await Promise.race([
-    waitForLockWaiters(1, 2_000),
+    waitForBlockedBy(w1Pid, 2_000),
     w2.then(() => false),
   ]);
 
@@ -327,13 +334,42 @@ async function liveAbandonedWriter() {
   const ms = Date.now() - t0;
   await stuck.query("rollback");
   await stuck.end();
-  check(r.errors.length === 1 && /lock timeout/i.test(r.errors[0]) && ms < 15_000, "live: writer behind an abandoned event transaction fails with lock timeout, not a hang", { ms, errors: r.errors });
+  const e = r.errors[0] as unknown;
+  check(r.errors.length === 1 && e === "retryable_not_committed" && ms < 15_000, "live: writer behind an abandoned event transaction fails with retryable_not_committed (lock timeout), not a hang", { ms, errors: r.errors });
 }
 
+/** An unrelated lock waiter must not satisfy waitForBlockedBy (the reviewers' false-positive case). */
+async function helperIgnoresUnrelatedWaiters() {
+  const holder = await rawClient(), waiter = await rawClient(), bystander = await rawClient();
+  const key = 917_000 + Math.floor(Math.random() * 1000);
+  await holder.query("select pg_advisory_lock($1)", [key]);
+  const waiting = waiter.query("select pg_advisory_lock($1)", [key]).catch(() => {});
+  const bystanderPid = await pidOf(bystander); // holds nothing
+  const holderPid = await pidOf(holder);
+  const sawHolder = await waitForBlockedBy(holderPid, 3_000);
+  const sawBystander = await waitForBlockedBy(bystanderPid, 1_000);
+  check(sawHolder && !sawBystander, "helper: detects a waiter blocked by the named holder, ignores lock waiters blocked by anyone else", { sawHolder, sawBystander });
+  await holder.query("select pg_advisory_unlock($1)", [key]);
+  await waiting; await waiter.query("select pg_advisory_unlock_all()");
+  for (const c of [holder, waiter, bystander]) await c.end();
+}
+
+const SELECTORS = new Set(["r4", "r5", "live", "helper", "r4-serializable"]);
+
 async function main() {
-  await setup();
   const only = process.argv[2];
-  if (!only || only === "r4") {
+  if (only !== undefined && !SELECTORS.has(only)) {
+    console.error(`unknown selector "${only}"; expected one of: ${[...SELECTORS].join(", ")}`);
+    process.exit(2);
+  }
+  await setup();
+  if (!only || only === "helper") await helperIgnoresUnrelatedWaiters();
+  if (only === "r4-serializable") {
+    // This run must really have a non-default default, or it proves nothing.
+    const iso = (await pool.query("show default_transaction_isolation")).rows[0].default_transaction_isolation;
+    check(iso === "serializable", "R4 rerun: database default isolation is SERIALIZABLE for this run", iso);
+  }
+  if (!only || only === "r4" || only === "r4-serializable") {
     await r4HeldMessage(true);
     await r4HeldMessage(false);
     await r4HeldHandoff(true);
@@ -348,6 +384,21 @@ async function main() {
   if (!only || only === "live") {
     await liveMixedTraffic();
     await liveAbandonedWriter();
+  }
+  if (!only) {
+    // Mandatory: R4 again in a child whose sessions default to SERIALIZABLE.
+    const { spawnSync } = await import("node:child_process");
+    const { fileURLToPath } = await import("node:url");
+    const url = new URL(process.env.DATABASE_URL!);
+    url.searchParams.set("options", "-c default_transaction_isolation=serializable");
+    const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "r4-serializable"], {
+      env: { ...process.env, DATABASE_URL: url.href }, encoding: "utf8", timeout: 150_000,
+    });
+    for (const line of (child.stdout ?? "").split("\n").filter((l) => /^(ok|FAIL) /.test(l))) {
+      console.log(line.replace(/^(ok  |FAIL) /, "$1 [serializable] "));
+      if (line.startsWith("FAIL")) failures += 1;
+    }
+    check(child.status === 0, "R4 rerun under SERIALIZABLE default completed", { status: child.status, stderr: (child.stderr ?? "").slice(0, 200) });
   }
   console.log(failures === 0 ? "ALL PASS" : `${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);

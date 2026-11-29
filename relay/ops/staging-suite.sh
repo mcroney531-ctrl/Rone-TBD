@@ -25,7 +25,7 @@ await c.query("insert into agent_credentials(agent_id,token_hash,label) values($
 console.log("export "+v+"="+t)}await c.end()})()')"
 export RELAY_URL=http://localhost:3999/mcp RELAY_RACE_TEST=1
 TOTAL_FAIL=0
-for t in acceptanceTest testNewTools concurrencyTest raceTest poolSaturationTest r6Test; do
+for t in acceptanceTest testNewTools concurrencyTest raceTest poolSaturationTest r6Test r6ReviewTest pgErrorTest migration006Test migration009Test; do
   if [ ! -f "dist/scripts/$t.js" ]; then echo "SUITE $t: not present at this commit"; continue; fi
   timeout 300 node "dist/scripts/$t.js" > "/tmp/$t.log" 2>&1; rc=$?
   oks=$(grep -c '^ok' "/tmp/$t.log"); fails=$(grep -c '^FAIL' "/tmp/$t.log")
@@ -37,4 +37,19 @@ kill %1 2>/dev/null
 echo "SUITE server log errors: $(grep -ci 'error' /tmp/server.log)"
 echo "SUITE DONE commit=$SHA failed_suites=$TOTAL_FAIL"
 node -e 'const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();await c.query("drop database "+process.argv[1]+" with (force)");console.log("SUITE dropped "+process.argv[1]);await c.end()})()' "$DB"
+
+# Read-only: the staging relay database applied the reviewed 006 before its preconditions were corrected.
+# Check its live state against the corrected preconditions instead of treating the ledger row as a test.
+node -e '
+const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();
+const l=(await c.query("select filename, applied_at from schema_migrations where filename like \x27006%\x27")).rows[0];
+const s=(await c.query("select increment_by, cache_size, cycle, max_value from pg_sequences where sequencename = \x27events_seq_seq\x27")).rows[0];
+const q=(await c.query("select last_value, is_called from events_seq_seq")).rows[0];
+const m=(await c.query("select coalesce(max(seq),0) mx, count(*) n, count(*) filter (where seq is null) nulls, count(seq)-count(distinct seq) dups from events")).rows[0];
+const t=(await c.query("select count(*)::int n from pg_trigger where tgname = \x27events_commit_order\x27 and tgenabled <> \x27D\x27")).rows[0].n;
+const d=(await c.query("select column_default from information_schema.columns where table_name=\x27events\x27 and column_name=\x27seq\x27")).rows[0].column_default;
+const next = q.is_called ? Number(q.last_value) + Number(s.increment_by) : Number(q.last_value);
+const ok = Number(s.increment_by)===1 && Number(s.cache_size)===1 && !s.cycle && next > Number(m.mx) && next < 9007199254740991 - 1e9 && t===1 && d===null && Number(m.nulls)===0 && Number(m.dups)===0;
+console.log("STAGING006 applied="+(l?l.applied_at.toISOString():"no")+" increment="+s.increment_by+" cache="+s.cache_size+" cycle="+s.cycle+" last_value="+q.last_value+" is_called="+q.is_called+" next="+next+" max_seq="+m.mx+" events="+m.n+" null_seq="+m.nulls+" dup_seq="+m.dups+" trigger_enabled="+(t===1)+" seq_default="+(d===null?"none":d)+" -> "+(ok?"SATISFIES corrected preconditions":"DOES NOT SATISFY"));
+await c.end()})().catch(e=>{console.log("STAGING006 probe error "+e.message);process.exit(0)})'
 exit 0

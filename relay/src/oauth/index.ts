@@ -2,7 +2,8 @@ import type { Express, Request, Response } from "express";
 import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { pool } from "../db.js";
 import type { AuthenticatedAgent } from "../auth.js";
-import { SCOPE_WRITE, SUPPORTED_SCOPES, type OAuthConfig } from "./config.js";
+import { SUPPORTED_SCOPES, type OAuthConfig } from "./config.js";
+import { canWrite } from "../authz.js";
 import { ownerRouter } from "./owner.js";
 import { ACCESS_PREFIX, RelayOAuthProvider, purgeExpired, recordSessionFingerprint, touchGrant } from "./provider.js";
 
@@ -74,7 +75,8 @@ export function mountOAuth(app: Express, cfg: OAuthConfig): OAuthFrontDoor {
       };
     },
     rejectInsufficientScope(caller, body, res) {
-      if (!caller.oauthScopes || caller.oauthScopes.includes(SCOPE_WRITE)) return false;
+      // Same policy as everywhere else (authz.canWrite): write counts only together with read.
+      if (canWrite(caller)) return false;
       const calls = (Array.isArray(body) ? body : [body]) as any[];
       const writes = calls.some((m) => m?.method === "tools/call" && WRITE_TOOLS.has(String(m?.params?.name)));
       if (!writes) return false;

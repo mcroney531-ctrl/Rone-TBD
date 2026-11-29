@@ -352,6 +352,16 @@ async function main() {
 
   // The simulated-OAuth cases from r6Test, now through real tokens.
   check((await tool(AT, "send_message", { project_id: P, to_agent_id: A, body: { t: "hi" }, idempotency_key: k() })).ok, "real path: read+write token = table level (participate) can send");
+  // R6 review B2 through the real OAuth path: no global sequence numbers, project-local event cursor.
+  {
+    await tool(bearerA, "send_message", { project_id: Q, to_agent_id: A, body: { t: "noise" }, idempotency_key: k() });
+    const sent = await tool(AT, "send_message", { project_id: P, to_agent_id: A, body: { t: "seq?" }, idempotency_key: k() });
+    const thr = await tool(AT, "get_thread", { thread_id: mA.data.thread_id });
+    check(sent.ok && sent.data.seq === undefined && thr.ok && thr.data.messages.every((m) => m.seq === undefined), "real path (R6 B2): GPT's message responses carry no global seq");
+    const ev = await tool(AT, "list_events", { project_id: P });
+    const seqs = (ev.data?.events ?? []).map((e) => e.seq);
+    check(ev.ok && seqs.length > 0 && seqs.every((v, i) => v === i + 1), "real path (R6 B2): GPT's event cursor is project-local, 1..n with no gaps", seqs);
+  }
   check((await tool(AT, "send_message", { project_id: Q, to_agent_id: A, body: { t: "x" }, idempotency_key: k() })).error === "not_found", "real path: write scope doesn't widen past the table (forbidden project -> not_found)");
   check((await tool(AT, "send_message", { project_id: PO, to_agent_id: A, body: { t: "x" }, idempotency_key: k() })).error === "tool_not_permitted", "real path: observe table level caps a write token");
   check((await tool(AT, "get_message", { message_id: mQ.data.message_id })).error === "not_found", "real path: forbidden message by ID -> not_found");

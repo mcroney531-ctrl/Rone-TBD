@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { withTransaction } from "../db.js";
 import { recordEvent } from "../projects.js";
+import { assertSameProjectDecisionRef, filterDecisionRef } from "../refs.js";
 import type { AuthenticatedAgent } from "../auth.js";
-import { missing, requireProject, requireUnrestricted } from "../authz.js";
+import { isRestricted, missing, NotFoundError, requireProject, requireUnrestricted } from "../authz.js";
+import { globalSeqFor } from "../authz.js";
 
 export const getThreadSchema = z.object({
   thread_id: z.string().min(1),
@@ -70,6 +72,18 @@ async function markPulledForCaller(
 
 export async function getThread(caller: AuthenticatedAgent, input: z.infer<typeof getThreadSchema>) {
   return withTransaction(async (client) => {
+    // Authorize from one indexed metadata row before touching any content, so a
+    // denial costs the same whatever the hidden thread holds (review finding B3).
+    const head = await client.query(`select project_id from messages where thread_id = $1 limit 1`, [input.thread_id]);
+    if (head.rowCount === 0) {
+      if (isRestricted(caller)) throw new NotFoundError();
+      // Unrestricted contract (unchanged from before R6): an unknown thread is empty, not an error.
+      const r = await client.query(`select resolved_by_agent_id, resolved_at, decision_ref from thread_resolutions where thread_id = $1`, [input.thread_id]);
+      return { messages: [], resolved: r.rowCount ? r.rows[0] : null };
+    }
+    // A thread lives in exactly one project (send_message enforces it).
+    const level = await requireProject(client, caller, head.rows[0].project_id, "observe");
+
     const messagesResult = await client.query(
       `select message_id, project_id, thread_id, reply_to, from_agent_id,
               to_agent_id, broadcast, body, seq, created_at
@@ -78,12 +92,6 @@ export async function getThread(caller: AuthenticatedAgent, input: z.infer<typeo
         order by created_at asc`,
       [input.thread_id]
     );
-
-    if (messagesResult.rowCount === 0) {
-      throw missing(caller, "thread not found");
-    }
-    // A thread lives in exactly one project (send_message enforces it).
-    const level = await requireProject(client, caller, messagesResult.rows[0].project_id, "observe");
 
     const messageIds = messagesResult.rows.map((r) => r.message_id as string);
     // R6: observe-level reads have no side effects at all.
@@ -105,16 +113,23 @@ export async function getThread(caller: AuthenticatedAgent, input: z.infer<typeo
     return {
       messages: messagesResult.rows.map((m) => ({
         ...m,
-        seq: Number(m.seq),
+        seq: globalSeqFor(caller, m.seq),
         receipts: receiptsResult.rows.filter((r) => r.message_id === m.message_id),
       })),
-      resolved: resolution.rowCount ? resolution.rows[0] : null,
+      resolved: resolution.rowCount
+        ? { ...resolution.rows[0], decision_ref: await filterDecisionRef(client, caller, resolution.rows[0].decision_ref) }
+        : null,
     };
   });
 }
 
 export async function getMessage(caller: AuthenticatedAgent, input: z.infer<typeof getMessageSchema>) {
   return withTransaction(async (client) => {
+    const head = await client.query(`select project_id from messages where message_id = $1`, [input.message_id]);
+    if (head.rowCount === 0) {
+      throw missing(caller, "message not found");
+    }
+    const level = await requireProject(client, caller, head.rows[0].project_id, "observe");
     const messageResult = await client.query(
       `select message_id, project_id, thread_id, reply_to, from_agent_id,
               to_agent_id, broadcast, body, seq, created_at
@@ -122,10 +137,6 @@ export async function getMessage(caller: AuthenticatedAgent, input: z.infer<type
         where message_id = $1`,
       [input.message_id]
     );
-    if (messageResult.rowCount === 0) {
-      throw missing(caller, "message not found");
-    }
-    const level = await requireProject(client, caller, messageResult.rows[0].project_id, "observe");
 
     if (level !== "observe") {
       await markPulledForCaller(client, caller.agentId, [input.message_id]);
@@ -133,7 +144,7 @@ export async function getMessage(caller: AuthenticatedAgent, input: z.infer<type
 
     const receipts = await receiptsFor(client, [input.message_id]);
     const m = messageResult.rows[0];
-    return { ...m, seq: Number(m.seq), receipts };
+    return { ...m, seq: globalSeqFor(caller, m.seq), receipts };
   });
 }
 
@@ -152,6 +163,7 @@ export async function resolveThread(
       throw new Error("thread not found");
     }
     const projectId = projectResult.rows[0].project_id;
+    await assertSameProjectDecisionRef(client, input.decision_ref, projectId);
 
     await client.query(
       `insert into thread_resolutions (thread_id, resolved_by_agent_id, decision_ref)

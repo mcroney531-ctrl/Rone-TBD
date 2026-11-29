@@ -3,6 +3,7 @@ import { withTransaction } from "../db.js";
 import { newId } from "../id.js";
 import { checkIdempotency, hashPayload, resolveConflictingKey } from "../idempotency.js";
 import { canReceive, isRestricted, missing, requireProject, ToolNotPermittedError } from "../authz.js";
+import { globalSeqFor } from "../authz.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 
@@ -79,13 +80,14 @@ export async function sendMessage(
       "message_id",
       caller.agentId,
       input.idempotency_key,
-      requestHash
+      requestHash,
+      projectId
     );
     if (existing) {
       return {
         message_id: existing.message_id as string,
         thread_id: existing.thread_id as string,
-        seq: Number(existing.seq),
+        seq: globalSeqFor(caller, existing.seq),
         replayed: true,
       };
     }
@@ -99,12 +101,15 @@ export async function sendMessage(
     // The unique constraint is the arbiter, not the check above: two
     // concurrent sends with the same key can both pass that check. The loser
     // of the insert gets zero rows and replays the winner (or conflicts).
+    // The target is the (agent, project, key) constraint from migration 009, which
+    // always ships with this code. (The R4/R5 branch uses a target-free ON CONFLICT
+    // so that rolling back to it after 009 keeps sends working.)
     const inserted = await client.query(
       `insert into messages
          (message_id, idempotency_key, request_hash, project_id, thread_id,
           reply_to, from_agent_id, to_agent_id, broadcast, body)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-       on conflict (from_agent_id, idempotency_key) do nothing
+       on conflict (from_agent_id, project_id, idempotency_key) do nothing
        returning message_id`,
       [
         messageId,
@@ -121,11 +126,11 @@ export async function sendMessage(
     );
 
     if (inserted.rowCount === 0) {
-      const winner = await resolveConflictingKey(client, "messages", caller.agentId, input.idempotency_key, requestHash);
+      const winner = await resolveConflictingKey(client, "messages", caller.agentId, input.idempotency_key, requestHash, projectId);
       return {
         message_id: winner.message_id as string,
         thread_id: winner.thread_id as string,
-        seq: Number(winner.seq),
+        seq: globalSeqFor(caller, winner.seq),
         replayed: true,
       };
     }
@@ -173,7 +178,7 @@ export async function sendMessage(
     return {
       message_id: messageId,
       thread_id: threadId,
-      seq: Number(seqResult.rows[0].seq),
+      seq: globalSeqFor(caller, seqResult.rows[0].seq),
       replayed: false,
     };
   });

@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AuthenticatedAgent } from "./auth.js";
+import { RelayDbError, RETRYABLE_SQLSTATES } from "./db.js";
+import { requireReadScope } from "./authz.js";
 import { sendMessage, sendMessageSchema } from "./tools/sendMessage.js";
 import { getInbox, getInboxSchema } from "./tools/getInbox.js";
 import { ackMessage, ackMessageSchema } from "./tools/ackMessage.js";
@@ -34,8 +36,28 @@ function json(data: unknown) {
 }
 
 function errorResult(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
-  return { content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }], isError: true };
+  const body = toErrorBody(err);
+  return { content: [{ type: "text" as const, text: JSON.stringify(body) }], isError: true };
+}
+
+/**
+ * Stable error shapes for contention and connection failures, so callers can tell
+ * "definitely not written, safe to retry" from "may have been written, retry only
+ * with the same idempotency key". Everything else keeps its message.
+ */
+function toErrorBody(err: unknown): Record<string, unknown> {
+  if (err instanceof RelayDbError) {
+    return err.committed === false
+      ? { error: err.code, retryable: true, committed: false, reason: err.reason }
+      : { error: err.code, retryable: true, committed: "unknown", reason: err.reason,
+          hint: "the write may have succeeded; retry with the same idempotency_key to get its result" };
+  }
+  // A contention or connection failure outside a transaction (a plain read) did not write anything.
+  const code = (err as { code?: string })?.code;
+  if (code && RETRYABLE_SQLSTATES.has(code)) {
+    return { error: "retryable_not_committed", retryable: true, committed: false, reason: code };
+  }
+  return { error: err instanceof Error ? err.message : String(err) };
 }
 
 /**
@@ -50,13 +72,19 @@ export interface ToolHooks {
 
 export function buildMcpServer(caller: AuthenticatedAgent, hooks: ToolHooks = {}): McpServer {
   const server = new McpServer({ name: "agent-relay", version: "1.0.0" });
-  if (hooks.onToolSuccess) {
+  {
+    // One wrapper around every tool:
+    //  - the scope gate: an OAuth caller without relay.read gets nothing but whoami (R6 review B1)
+    //  - the success hook: OAuth idle expiry counts only successful tool calls
     const onSuccess = hooks.onToolSuccess;
     const register = server.registerTool.bind(server) as (...a: any[]) => any;
     (server as any).registerTool = (name: string, config: unknown, handler: (...a: any[]) => Promise<any>) =>
       register(name, config, async (...a: any[]) => {
+        if (name !== "whoami") {
+          try { requireReadScope(caller); } catch (err) { return errorResult(err); }
+        }
         const result = await handler(...a);
-        if (!result?.isError) await onSuccess(name).catch(() => {});
+        if (onSuccess && !result?.isError) await onSuccess(name).catch(() => {});
         return result;
       });
   }
@@ -69,7 +97,7 @@ export function buildMcpServer(caller: AuthenticatedAgent, hooks: ToolHooks = {}
       inputSchema: z.object({}),
     },
     async () => {
-      return json({ agent_id: caller.agentId, display_name: caller.displayName, kind: caller.kind, scope: caller.scope ?? "all" });
+      return json({ agent_id: caller.agentId, display_name: caller.displayName, kind: caller.kind, scope: caller.scope });
     }
   );
 

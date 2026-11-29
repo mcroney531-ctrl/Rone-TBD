@@ -2,7 +2,7 @@ import { z } from "zod";
 import { withTransaction } from "../db.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
-import { isRestricted, mayCreateProjects, requireUnrestricted, ToolNotPermittedError } from "../authz.js";
+import { isRestricted, mayCreateProjects, requireUnrestricted, ToolNotPermittedError, requireReadScope } from "../authz.js";
 
 const PATCHABLE_FIELDS = [
   "objective",
@@ -47,6 +47,7 @@ export async function getProjectState(caller: AuthenticatedAgent, input: z.infer
   // R6: restricted agents read state through get_project_context instead
   // (this tool also creates the project as a side effect).
   if (isRestricted(caller)) throw new ToolNotPermittedError();
+  requireReadScope(caller); // also enforced in front of every tool (mcpServer.ts)
   return withTransaction(async (client) => {
     if (mayCreateProjects(caller)) {
       await ensureProject(client, input.project_id);
