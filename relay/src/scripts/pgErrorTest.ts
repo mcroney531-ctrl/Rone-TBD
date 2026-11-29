@@ -163,6 +163,28 @@ async function child(name: string) {
     await p;
     out.rows = await admin(async (c) => (await c.query("select count(*)::int n from hf_commit_probe")).rows[0].n);
     await admin(async (c) => { await c.query("drop table hf_commit_probe"); await c.query("drop function hf_stall()"); });
+  } else if (name === "commit-acked-then-lost") {
+    // COMMIT is acknowledged, then the connection fails before the caller resumes. The
+    // write is durable, so success is the correct answer; the client must still be discarded.
+    await admin(async (c) => { await c.query("drop table if exists hf_ack"); await c.query("create table hf_ack (id int)"); });
+    let ackClient: any;
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      ackClient = c;
+      const realQuery = c.query.bind(c);
+      (c as any).query = async (q: any, ...rest: any[]) => {
+        const r = await realQuery(q, ...rest);
+        if (q === "COMMIT") c.emit("error", new Error("injected loss after COMMIT acknowledged"));
+        return r;
+      };
+      await c.query("insert into hf_ack values (1)");
+      return "ok";
+    }));
+    out.rows = await admin(async (c) => (await c.query("select count(*)::int n from hf_ack")).rows[0].n);
+    const next = await pool.connect();
+    out.reused = next === ackClient;
+    next.release();
+    await admin(async (c) => c.query("drop table hf_ack"));
   } else if (name === "pool-query-killed") {
     // Standalone pool.query (no transaction) killed mid-query.
     const pid = (await pool.query("select pg_backend_pid() as p")).rows[0].p;
@@ -242,6 +264,9 @@ function parent() {
 
   const m = run("killed-during-commit");
   check(healthy(m) && m.res.result === "rejected" && m.res.calls === 1 && m.res.rows === 0, "killed during COMMIT: error, callback once, no retry, nothing written", m);
+
+  const ack = run("commit-acked-then-lost");
+  check(healthy(ack) && ack.res.result === "resolved" && ack.res.value === "ok" && ack.res.rows === 1 && ack.res.calls === 1 && ack.res.reused === false, "COMMIT acknowledged then connection lost: success (it committed), client discarded", ack);
 
   const q = run("pool-query-killed");
   check(healthy(q) && q.res.result === "rejected", "standalone pool.query killed mid-query: rejects, process survives", q);
