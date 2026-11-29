@@ -116,6 +116,7 @@ R6 adds the project boundary for restricted agents (migration 007, `src/authz.ts
     - The R4/R5 branch uses `ON CONFLICT DO NOTHING` without a target, so it also runs on it. A named target would be an error once the old constraint is gone, and would break sends.
     - After a rollback, a key that exists in two projects makes older code answer `idempotency_conflict`, never a replay of the wrong message, because the payload hash covers the project.
     - Rolling back past R6 still removes the boundary (item 2).
+    - Verified 2026-11-29: on a database migrated through 009 by `4785e56`, both `29cdd94` (R4/R5) and `196b2b3` (production) pass acceptance, testNewTools, concurrency and pool saturation. Every event got a unique `project_seq` from the trigger. Before the fix, `708555b` failed its first send with "no unique or exclusion constraint matching the ON CONFLICT specification".
 18. **Rollback order when restricted credentials exist (B8):**
     1. Freeze issuance: no new credentials or OAuth grants.
     2. Revoke restricted bearer credentials, and OAuth grants plus `OAUTH_ENABLED=false`. Verify that none still authenticate.
