@@ -101,6 +101,9 @@ export async function sendMessage(
     // The unique constraint is the arbiter, not the check above: two
     // concurrent sends with the same key can both pass that check. The loser
     // of the insert gets zero rows and replays the winner (or conflicts).
+    // The target is the (agent, project, key) constraint from migration 009, which
+    // always ships with this code. (The R4/R5 branch uses a target-free ON CONFLICT
+    // so that rolling back to it after 009 keeps sends working.)
     const inserted = await client.query(
       `insert into messages
          (message_id, idempotency_key, request_hash, project_id, thread_id,
