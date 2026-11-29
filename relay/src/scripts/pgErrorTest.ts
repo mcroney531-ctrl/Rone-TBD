@@ -3,6 +3,10 @@
  * because the bug being tested is the process dying. Throwaway database only.
  *
  *   RELAY_RACE_TEST=1 DATABASE_URL=postgres://.../throwaway node dist/scripts/pgErrorTest.js
+ *
+ * Every case checks, in the child, that the process survived, that queries and
+ * transactions still work afterwards, that the client was released exactly once
+ * (pg throws on a double release), and that the dead client is not back in the pool.
  */
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -14,48 +18,188 @@ if (process.env.RELAY_RACE_TEST !== "1") {
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+async function admin<T>(f: (c: pg.Client) => Promise<T>): Promise<T> {
+  const c = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await c.connect();
+  try { return await f(c); } finally { await c.end(); }
+}
+
+/** Terminates a backend and fails unless Postgres says it did. */
 async function terminate(pid: number) {
-  const admin = new pg.Client({ connectionString: process.env.DATABASE_URL });
-  await admin.connect();
-  await admin.query("select pg_terminate_backend($1)", [pid]);
-  await admin.end();
+  const ok = await admin(async (c) => (await c.query("select pg_terminate_backend($1) as ok", [pid])).rows[0].ok);
+  if (ok !== true) throw new Error(`pg_terminate_backend(${pid}) returned ${ok}`);
+}
+
+/** Waits (bounded) until a backend is gone from pg_stat_activity. */
+async function waitGone(pid: number) {
+  for (let i = 0; i < 200; i++) {
+    const n = await admin(async (c) => (await c.query("select count(*)::int n from pg_stat_activity where pid = $1", [pid])).rows[0].n);
+    if (n === 0) return;
+    await sleep(25);
+  }
+  throw new Error(`backend ${pid} still present`);
+}
+
+/** Waits (bounded) until the client has seen its connection fail. */
+async function waitClientError(c: pg.PoolClient) {
+  const anyC = c as any;
+  for (let i = 0; i < 200; i++) {
+    if (anyC._ending || anyC._connectionError || anyC.connection?.stream?.destroyed) return;
+    await sleep(25);
+  }
+  throw new Error("client never observed the terminated connection");
+}
+
+/** Waits (bounded) until a backend is blocked on a lock (or idle-waiting inside a query). */
+async function waitActive(pid: number, state: string) {
+  for (let i = 0; i < 400; i++) {
+    const r = await admin(async (c) => (await c.query("select state, wait_event_type from pg_stat_activity where pid = $1", [pid])).rows[0]);
+    if (r && (r.wait_event_type === state || r.state === state)) return;
+    await sleep(25);
+  }
+  throw new Error(`backend ${pid} never reached ${state}`);
 }
 
 async function child(name: string) {
   const { pool, withTransaction } = await import("../db.js");
   const out: Record<string, unknown> = {};
+  let calls = 0;
+  const capture = async (f: () => Promise<unknown>) => {
+    try { out.value = await f(); out.result = "resolved"; }
+    catch (e) { out.result = "rejected"; out.error = (e as Error).message; out.code = (e as any).code ?? null; }
+  };
+
   if (name === "idle-in-transaction") {
-    // Backend dies while the transaction is open and no query is running.
-    try {
-      await withTransaction(async (c) => {
-        const pid = (await c.query("select pg_backend_pid() as p")).rows[0].p;
-        await terminate(pid);
-        await sleep(500);
-        await c.query("select 1");
-      });
-      out.result = "no error";
-    } catch (e) { out.result = "rejected"; out.error = (e as Error).message.slice(0, 80); }
+    // Backend dies between queries, while the transaction is open and idle.
+    let pid = 0;
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      pid = (await c.query("select pg_backend_pid() as p")).rows[0].p;
+      await terminate(pid);
+      await waitGone(pid);
+      await waitClientError(c);
+      await c.query("select 1");
+    }));
+    out.pidGone = pid;
   } else if (name === "original-error-preserved") {
-    // The callback fails after the connection is gone; the caller must see the callback's error, not ROLLBACK's.
-    try {
-      await withTransaction(async (c) => {
-        const pid = (await c.query("select pg_backend_pid() as p")).rows[0].p;
-        await terminate(pid);
-        await sleep(500);
-        throw new Error("original failure");
-      });
-    } catch (e) { out.error = (e as Error).message; }
+    // fn fails for its own reason after the connection is gone: the caller sees fn's error.
+    const mine = new Error("original failure");
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      const pid = (await c.query("select pg_backend_pid() as p")).rows[0].p;
+      await terminate(pid);
+      await waitGone(pid);
+      await waitClientError(c);
+      throw mine;
+    }).catch((e) => { out.identity = e === mine; throw e; }));
+  } else if (name === "rollback-rejects") {
+    // ROLLBACK itself fails on a healthy connection: fn's error survives, the client is destroyed.
+    const mine = new Error("original failure");
+    let target: any;
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      target = c;
+      const realQuery = c.query.bind(c);
+      (c as any).query = (q: any, ...rest: any[]) => q === "ROLLBACK" ? Promise.reject(new Error("forced rollback failure")) : realQuery(q, ...rest);
+      throw mine;
+    }).catch((e) => { out.identity = e === mine; throw e; }));
+    out.destroyedClientEnded = target?._ending === true;
+  } else if (name === "checkout-gap") {
+    // A connection error emitted while the client is being handed out, before the
+    // caller can attach anything (the window a per-transaction listener misses). The
+    // injected event doesn't break the socket, so the transaction itself may succeed; what
+    // matters is that the process survives and the client is discarded, not reused.
+    let gapClient: unknown;
+    // queueMicrotask at acquire runs after pg-pool has handed the client over (its idle
+    // listener removed) and before the awaiting caller resumes: exactly the gap.
+    pool.once("acquire", (c) => { gapClient = c; queueMicrotask(() => c.emit("error", new Error("injected checkout-gap error"))); });
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      await sleep(50);
+      return (await c.query("select 1 as ok")).rows[0].ok;
+    }));
+    const next = await pool.connect();
+    out.reused = next === gapClient;
+    next.release();
+  } else if (name === "first-error-surfaced") {
+    // The connection error, not pg's later "not queryable", reaches the caller; later events don't overwrite it.
+    const first = new Error("first connection error");
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      c.emit("error", first);
+      c.emit("error", new Error("second connection error"));
+      (c as any)._queryable = false;
+      await c.query("select 1");
+    }).catch((e) => { out.identity = e === first; throw e; }));
+  } else if (name === "killed-mid-query") {
+    let pid = 0;
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      pid = (await c.query("select pg_backend_pid() as p")).rows[0].p;
+      const q = c.query("select pg_sleep(30)");
+      q.catch(() => {}); // rejection is awaited below; don't let it count as unhandled meanwhile
+      await waitActive(pid, "Timeout");
+      await terminate(pid);
+      await q;
+    }));
+  } else if (name === "killed-during-commit") {
+    // A deferred constraint trigger stalls COMMIT; the backend is killed while COMMIT is in flight.
+    await admin(async (c) => {
+      await c.query("drop table if exists hf_commit_probe");
+      await c.query("create table hf_commit_probe (id int)");
+      await c.query("create or replace function hf_stall() returns trigger language plpgsql as $$ begin perform pg_sleep(30); return null; end $$");
+      await c.query("create constraint trigger hf_stall after insert on hf_commit_probe deferrable initially deferred for each row execute function hf_stall()");
+    });
+    let pid = 0;
+    const p = capture(() => withTransaction(async (c) => {
+      calls++;
+      pid = (await c.query("select pg_backend_pid() as p")).rows[0].p;
+      await c.query("insert into hf_commit_probe values (1)");
+      return "committed?";
+    }));
+    while (!pid) await sleep(10);
+    await waitActive(pid, "Timeout");
+    await terminate(pid);
+    await p;
+    out.rows = await admin(async (c) => (await c.query("select count(*)::int n from hf_commit_probe")).rows[0].n);
+    await admin(async (c) => { await c.query("drop table hf_commit_probe"); await c.query("drop function hf_stall()"); });
+  } else if (name === "pool-query-killed") {
+    // Standalone pool.query (no transaction) killed mid-query.
+    const pid = (await pool.query("select pg_backend_pid() as p")).rows[0].p;
+    await capture(() => Promise.all([
+      pool.query("select pg_sleep(30), pg_backend_pid()"),
+      (async () => { await waitActive(pid, "Timeout"); await terminate(pid); })(),
+    ]));
   } else if (name === "idle-pooled-client") {
-    // A pooled, idle (not checked out) client loses its connection.
     const pid = (await pool.query("select pg_backend_pid() as p")).rows[0].p;
     await terminate(pid);
-    await sleep(500);
+    await waitGone(pid);
+    for (let i = 0; i < 200 && pool.totalCount > 0; i++) await sleep(25);
     out.result = "survived";
+  } else if (name === "ordinary") {
+    // Normal commit and rollback are unchanged, and nothing accumulates over many transactions.
+    await admin(async (c) => { await c.query("drop table if exists hf_ord"); await c.query("create table hf_ord (id int)"); });
+    for (let i = 0; i < 200; i++) await withTransaction(async (c) => { await c.query("insert into hf_ord values ($1)", [i]); });
+    let rolledBack = 0;
+    for (let i = 0; i < 50; i++) {
+      try { await withTransaction(async (c) => { await c.query("insert into hf_ord values (-1)"); throw new Error("app"); }); }
+      catch (e) { if ((e as Error).message === "app") rolledBack++; }
+    }
+    out.rows = await admin(async (c) => (await c.query("select count(*)::int n, count(*) filter (where id = -1)::int neg from hf_ord")).rows[0]);
+    out.rolledBack = rolledBack;
+    const c = await pool.connect();
+    out.listeners = c.listenerCount("error");
+    c.release();
+    await admin(async (c2) => c2.query("drop table hf_ord"));
   }
-  // In every case the process must still serve requests, and transactions must still work.
+
+  out.calls = calls;
+  // A dead client must not be handed out again: everything idle in the pool must answer.
   out.after = (await pool.query("select 1 as ok")).rows[0].ok;
   out.txAfter = await withTransaction(async (c) => (await c.query("select 2 as ok")).rows[0].ok);
-  out.poolTotal = pool.totalCount;
+  out.total = pool.totalCount;
+  out.idle = pool.idleCount;
+  out.waiting = pool.waitingCount;
   console.log("RESULT " + JSON.stringify(out));
   await pool.end();
 }
@@ -63,25 +207,51 @@ async function child(name: string) {
 function parent() {
   let failures = 0;
   const check = (ok: boolean, label: string, detail?: unknown) => {
-    console.log(`${ok ? "ok  " : "FAIL"} ${label}${detail !== undefined ? "  " + JSON.stringify(detail).slice(0, 200) : ""}`);
+    console.log(`${ok ? "ok  " : "FAIL"} ${label}${detail !== undefined && !ok ? "  " + JSON.stringify(detail).slice(0, 400) : ""}`);
     if (!ok) failures++;
   };
   const self = fileURLToPath(import.meta.url);
   const run = (name: string) => {
-    const r = spawnSync(process.execPath, [self, "child", name], { env: process.env, encoding: "utf8", timeout: 30_000 });
+    const r = spawnSync(process.execPath, [self, "child", name], { env: process.env, encoding: "utf8", timeout: 60_000 });
     const line = (r.stdout ?? "").split("\n").find((l) => l.startsWith("RESULT "));
-    return { status: r.status, res: line ? JSON.parse(line.slice(7)) : null, stderr: (r.stderr ?? "").slice(0, 200) };
+    const stderr = (r.stderr ?? "");
+    return { status: r.status, res: line ? JSON.parse(line.slice(7)) : null, stderr: stderr.slice(0, 300), doubleRelease: /Release called on client which has already been released/.test(stderr) };
   };
+  // Process survived, pool healthy afterwards, no double release, nothing left waiting.
+  const healthy = (x: ReturnType<typeof run>) =>
+    x.status === 0 && !x.doubleRelease && x.res?.after === 1 && x.res?.txAfter === 2 && x.res?.waiting === 0 && x.res?.total === x.res?.idle;
 
   const a = run("idle-in-transaction");
-  check(a.status === 0 && a.res?.result === "rejected", "backend killed inside a transaction: the request fails, the process survives", { status: a.status, res: a.res, stderr: a.stderr });
-  check(a.res?.after === 1 && a.res?.txAfter === 2, "after that, queries and transactions still work", a.res);
+  check(healthy(a) && a.res.result === "rejected" && a.res.calls === 1, "killed between queries: request fails once, process survives, pool healthy", a);
+  check(/terminat/i.test(a.res?.error ?? "") && !/not queryable/.test(a.res?.error ?? ""), "killed between queries: caller sees the connection error, not 'not queryable'", a.res);
 
   const b = run("original-error-preserved");
-  check(b.status === 0 && b.res?.error === "original failure", "a failed ROLLBACK doesn't replace the original error", { status: b.status, res: b.res, stderr: b.stderr });
+  check(healthy(b) && b.res.error === "original failure" && b.res.identity === true && b.res.calls === 1, "fn's own error is preserved (same object) when the connection is already gone", b);
+
+  const r = run("rollback-rejects");
+  check(healthy(r) && r.res.identity === true && r.res.destroyedClientEnded === true, "ROLLBACK rejects: fn's error survives, the client is destroyed, not reused", r);
+
+  const g = run("checkout-gap");
+  check(healthy(g) && g.res.calls === 1 && g.res.reused === false, "error during checkout: no crash, callback once, client discarded", g);
+
+  const f = run("first-error-surfaced");
+  check(healthy(f) && f.res.identity === true, "first connection error reaches the caller; a later one doesn't overwrite it", f);
+
+  const k = run("killed-mid-query");
+  check(healthy(k) && k.res.result === "rejected" && k.res.code === "57P01" && k.res.calls === 1, "killed mid-query: Postgres's termination error, callback once, pool healthy", k);
+
+  const m = run("killed-during-commit");
+  check(healthy(m) && m.res.result === "rejected" && m.res.calls === 1 && m.res.rows === 0, "killed during COMMIT: error, callback once, no retry, nothing written", m);
+
+  const q = run("pool-query-killed");
+  check(healthy(q) && q.res.result === "rejected", "standalone pool.query killed mid-query: rejects, process survives", q);
 
   const c = run("idle-pooled-client");
-  check(c.status === 0 && c.res?.result === "survived" && c.res?.after === 1, "idle pooled client killed: the process survives and the pool recovers", { status: c.status, res: c.res, stderr: c.stderr });
+  check(healthy(c) && c.res.result === "survived", "idle pooled client killed: process survives, pool recovers", c);
+
+  const o = run("ordinary");
+  check(healthy(o) && o.res.rows?.n === 200 && o.res.rows?.neg === 0 && o.res.rolledBack === 50, "ordinary commit and rollback unchanged over 250 transactions", o);
+  check(o.res?.listeners !== undefined && o.res.listeners <= 2, "listeners don't accumulate on a reused client", o.res);
 
   console.log(failures === 0 ? "ALL PASS" : `${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);
