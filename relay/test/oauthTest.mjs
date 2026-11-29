@@ -563,6 +563,15 @@ async function main() {
   check((await tool(bearerA, "whoami", {})).ok, "flag off: bearer agents unaffected");
   off.child.kill(); await off.done;
 
+  // ---------- secrets never persisted ----------
+  {
+    const tables = (await db.query(`select tablename from pg_tables where schemaname = 'public'`)).rows.map((r) => r.tablename);
+    let dump = "";
+    for (const t of tables) dump += (await db.query(`select coalesce(string_agg(row_to_json(x)::text, E'\\n'), '') as d from "${t}" x`)).rows[0].d + "\n";
+    const stored = [...secrets].filter((v) => dump.includes(v));
+    check(stored.length === 0, `database scan: none of ${secrets.size} secret values (codes, tokens, verifiers, enrollment codes, sessions) stored in any of ${tables.length} tables`, { stored: stored.length });
+  }
+
   // ---------- secrets never logged ----------
   const leaked = [...secrets].filter((s) => serverLog.includes(s));
   check(leaked.length === 0, `log scan: none of ${secrets.size} secret values appear in server output`, { leaked: leaked.length });

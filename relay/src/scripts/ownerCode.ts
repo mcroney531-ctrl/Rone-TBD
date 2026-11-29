@@ -7,8 +7,10 @@ import { audit } from "../oauth/audit.js";
 /**
  * Installs a one-time owner code. Needs DATABASE_URL; there is no HTTP way to do this.
  *   owner-code enroll|recover --hash <sha256 hex>   install a code generated on the owner's device
- *                                                    (/owner/enroll "Generate code"); the plaintext never
- *                                                    reaches this machine. The only mode allowed on Railway.
+ *                                                    (/owner/enroll "Generate code"). The plaintext never
+ *                                                    reaches the CLI or its logs; it reaches the relay once,
+ *                                                    at redemption, and is hashed there. The only mode
+ *                                                    allowed on Railway.
  *   owner-code enroll|recover                        local only: mint a code and print it to this terminal
  * enroll adds a passkey; recover also revokes every existing passkey and owner session.
  * The code works once, expires 15 minutes after installation, and is stored only as a hash.

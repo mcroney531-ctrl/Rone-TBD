@@ -1,8 +1,11 @@
 /**
- * Owner surface: passkey enrollment (CLI-minted one-time code), passkey login,
+ * Owner surface: passkey enrollment (one-time code generated on the owner's device;
+ * only its hash is installed by the CLI), passkey login,
  * passkey-gated OAuth consent, and the narrow owner page (grants, revoke,
  * revoke all, passkeys). Nothing here works without a passkey, except
- * enrollment, which needs a one-time code that only the CLI can create.
+ * enrollment, which needs a one-time code whose hash only the CLI can install.
+ * The code itself reaches this server once, in a POST body, and is hashed on arrival:
+ * it is never stored, logged, echoed in errors, or placed in a URL.
  */
 import { Router, type Request, type Response } from "express";
 import { rateLimit } from "express-rate-limit";

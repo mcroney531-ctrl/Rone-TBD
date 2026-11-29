@@ -85,14 +85,15 @@ Off unless `OAUTH_ENABLED=true`. With it off, `/authorize`, `/token`, `/register
 
 **Enabling, in order:**
 1. Deploy with the flag off and confirm 008 applied.
-2. Mint an enrollment code: `npm run owner-code enroll` (database access required; single use, 15 minutes).
+2. Install an enrollment code. On `<base>/owner/enroll`, tap **Generate code**: the code is created in the browser and stays in that tab, and the page shows its SHA-256. Install the hash with `npm run owner-code enroll -- --hash <sha256>` (database access required; single use, valid 15 minutes from installation). On Railway the CLI refuses to mint a plaintext code.
+   - **Where the code travels:** nowhere until redemption. At redemption, the browser sends it once in the JSON body of `/owner/enroll/options` and `/owner/enroll/verify`, over HTTPS. Railway's edge terminates TLS, so it passes through Railway's proxy in transit, but in a request body, which Railway's HTTP logs don't record. The relay hashes it on arrival and uses only the hash. It is never stored, logged, echoed in an error, or put in a URL. The OAuth test scans the server log and every table for it.
 3. Set the variables above and `OAUTH_ENABLED=true`. Check the log for `oauth enabled for agent …`.
-4. Open `<base>/owner/enroll`, enter the code, and create a passkey on each device you'll approve from.
+4. Back on `<base>/owner/enroll` (same tab), create the passkey. Repeat with a new code for each device you'll approve from, unless your passkeys sync.
 5. Add the connector in ChatGPT with `<base>/mcp`. Consent opens `<base>/owner/consent` and needs a passkey every time, including reconnects.
 
 **Revoking:** use the owner page (`<base>/owner/`, passkey sign-in) for one grant or all. If the page is unavailable, `npm run oauth-grants revoke-all`. Either takes effect on the next request.
 
-**Recovery** (lost passkeys): `npm run owner-code recover`, then enroll at `/owner/enroll`. This revokes every existing passkey and owner session.
+**Recovery** (lost passkeys): generate a code on `/owner/enroll`, install its hash with `npm run owner-code recover -- --hash <sha256>`, then create the new passkey. This revokes every existing passkey and owner session.
 
 **Refresh reuse policy: strict, with evidence.** With five concurrent refreshes of one token, exactly one rotation succeeds. Under `strict`, the others count as reuse and end the grant, so ChatGPT would show "connection expired" and need a passkey reconnect. The OAuth spike saw 16 sequential refreshes and no concurrent ones. Staging tracks `refresh_count` and `last_refresh_at` per grant. If live use shows concurrent refreshes ending grants, the documented alternative is `OAUTH_REFRESH_REUSE=reject_only` (refuse the duplicate, keep the grant). That's a separate decision; it's not the default.
 
