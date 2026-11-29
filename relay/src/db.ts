@@ -22,12 +22,35 @@ export const pool = new Pool({
   idle_in_transaction_session_timeout: ms("RELAY_IDLE_IN_TX_TIMEOUT_MS", 60_000), // a transaction left open with nothing running
 });
 
-// Without a listener, a connection error on an idle pooled client (Postgres restart,
-// failover, a terminated backend) is an unhandled 'error' event and kills the process.
-// pg-pool already discards the broken client; this keeps the process alive.
+/**
+ * The first connection error each client reported. Recorded by one listener attached
+ * when the pool creates the client, so there is no moment (idle, checking out, inside a
+ * transaction, between queries) when an error event has no listener and kills the
+ * process. Only the first error is kept: later ones ("not queryable", a second
+ * termination notice) are consequences, not causes.
+ */
+const connectionErrors = new WeakMap<object, Error>();
+
+pool.on("connect", (client) => {
+  client.on("error", (err: Error) => {
+    if (!connectionErrors.has(client)) connectionErrors.set(client, err);
+  });
+});
+
+// pg-pool already discards an idle client whose connection fails; this just logs it.
 pool.on("error", (err) => {
   console.error("database: idle client error:", err.message);
 });
+
+/** Errors pg raises only because the connection was already lost, which hide the real cause. */
+function isConsequentialClientError(err: unknown): boolean {
+  const m = err instanceof Error ? err.message : "";
+  return (
+    m === "Client has encountered a connection error and is not queryable" ||
+    m === "Client was closed and is not queryable" ||
+    m === "Connection terminated unexpectedly"
+  );
+}
 
 /**
  * A database failure the caller can act on. `committed` is the important part:
@@ -90,42 +113,45 @@ export async function withTransaction<T>(
     if (isRetryable(err)) throw new RelayDbError("retryable_not_committed", false, "pool_acquire_timeout");
     throw err;
   }
-  // A checked-out client gets no pool listener. Its connection can still fail at any
-  // moment (including while idle inside this transaction); record it instead of crashing.
   let broken: Error | undefined;
-  const onError = (err: Error) => {
-    broken = err;
-  };
-  client.on("error", onError);
+  let rollbackFailure: Error | undefined;
   let commitSent = false;
   try {
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     const result = await fn(client);
     commitSent = true;
     await client.query("COMMIT");
+    // An acknowledged COMMIT is durable even if the connection fails right after.
     return result;
   } catch (err) {
-    if (!broken && isConnectionError(err)) broken = err as Error;
+    // Postgres reports a kill as an error *response* before the socket closes and the
+    // client emits 'error', so a connection-class error marks the client broken directly.
+    broken = connectionErrors.get(client) ?? (isConnectionError(err) ? (err as Error) : undefined);
     // An ordinary error response to COMMIT (serialization failure, deferred constraint)
     // means Postgres did not commit. A connection-level failure while COMMIT was in
     // flight leaves the outcome unknown: Postgres can report a shutdown or failover
     // after the commit is already durable locally.
-    const lostDuringCommit = commitSent && (broken !== undefined || isConnectionError(err));
+    const lostDuringCommit = commitSent && broken !== undefined;
     if (!broken && !commitSent) {
       try {
         await client.query("ROLLBACK");
-      } catch (rollbackErr) {
+      } catch (rbErr) {
         // Never let a failed rollback replace the error the caller needs to see.
-        broken = rollbackErr instanceof Error ? rollbackErr : new Error(String(rollbackErr));
+        rollbackFailure = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+        console.error("database: rollback failed; discarding client:", rollbackFailure.message);
       }
     }
-    if (lostDuringCommit) throw new RelayDbError("outcome_unknown", "unknown", reasonOf(err), err);
-    if (isRetryable(err)) throw new RelayDbError("retryable_not_committed", false, reasonOf(err), err);
-    throw err;
+    // fn's own error stands. pg's "not queryable" after a lost connection is replaced by
+    // the connection error that caused it.
+    const first = connectionErrors.get(client);
+    const primary = first && first !== err && isConsequentialClientError(err) ? first : err;
+    if (lostDuringCommit) throw new RelayDbError("outcome_unknown", "unknown", reasonOf(primary), primary);
+    if (isRetryable(primary)) throw new RelayDbError("retryable_not_committed", false, reasonOf(primary), primary);
+    throw primary;
   } finally {
-    client.off("error", onError);
-    // A client whose connection failed is destroyed, not returned to the pool.
-    client.release(broken);
+    // Released exactly once. A client whose connection failed, or whose ROLLBACK
+    // failed, is destroyed, not returned to the pool.
+    client.release(connectionErrors.get(client) ?? broken ?? rollbackFailure);
   }
 }
 
