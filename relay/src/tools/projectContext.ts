@@ -2,6 +2,7 @@ import { z } from "zod";
 import { withTransaction } from "../db.js";
 import { ensureProject } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
+import { mayCreateProjects, missing, requireProject } from "../authz.js";
 
 export const getProjectContextSchema = z.object({
   project_id: z.string().min(1),
@@ -19,12 +20,19 @@ export async function getProjectContext(
   input: z.infer<typeof getProjectContextSchema>
 ) {
   return withTransaction(async (client) => {
-    await ensureProject(client, input.project_id);
+    await requireProject(client, caller, input.project_id, "observe");
+    // R6: only callers allowed to create projects get the create-on-read side effect.
+    if (mayCreateProjects(caller)) {
+      await ensureProject(client, input.project_id);
+    }
 
     const stateResult = await client.query(
       `select * from project_state where project_id = $1`,
       [input.project_id]
     );
+    if (stateResult.rowCount === 0) {
+      throw missing(caller, "project not found");
+    }
 
     const handoffsResult = await client.query(
       `select handoff_id, from_agent_id, to_agent_id, objective, created_at

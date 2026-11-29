@@ -54,7 +54,7 @@ export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
       inputSchema: z.object({}),
     },
     async () => {
-      return json({ agent_id: caller.agentId, display_name: caller.displayName, kind: caller.kind });
+      return json({ agent_id: caller.agentId, display_name: caller.displayName, kind: caller.kind, scope: caller.scope ?? "all" });
     }
   );
 
@@ -146,7 +146,7 @@ export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
     },
     async (args) => {
       try {
-        return json(await resolveThread(caller.agentId, args));
+        return json(await resolveThread(caller, args));
       } catch (err) {
         return errorResult(err);
       }
@@ -161,7 +161,7 @@ export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
     },
     async (args) => {
       try {
-        return json(await getProjectState(args));
+        return json(await getProjectState(caller, args));
       } catch (err) {
         return errorResult(err);
       }
@@ -205,7 +205,7 @@ export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
     { description: "Fetch one handoff by id.", inputSchema: getHandoffSchema },
     async (args) => {
       try {
-        return json(await getHandoff(args));
+        return json(await getHandoff(caller, args));
       } catch (err) {
         return errorResult(err);
       }
@@ -217,7 +217,7 @@ export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
     { description: "List handoffs for a project, newest first.", inputSchema: listHandoffsSchema },
     async (args) => {
       try {
-        return json(await listHandoffs(args));
+        return json(await listHandoffs(caller, args));
       } catch (err) {
         return errorResult(err);
       }
@@ -248,7 +248,7 @@ export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
     },
     async (args) => {
       try {
-        return json(await listEvents(args));
+        return json(await listEvents(caller, args));
       } catch (err) {
         return errorResult(err);
       }

@@ -8,6 +8,7 @@
     "start": "node dist/index.js",
     "migrate": "node dist/scripts/migrate.js",
     "create-agent": "node dist/scripts/createAgent.js",
+    "set-project-access": "node dist/scripts/setProjectAccess.js",
     "test:contract": "node dist/scripts/acceptanceTest.js"
   },
   "dependencies": {

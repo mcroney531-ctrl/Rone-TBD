@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { pool } from "../db.js";
+import type { AuthenticatedAgent } from "../auth.js";
+import { requireProject } from "../authz.js";
 
 export const listEventsSchema = z.object({
   project_id: z.string().min(1),
@@ -7,7 +9,8 @@ export const listEventsSchema = z.object({
   limit: z.number().int().positive().max(500).optional(),
 });
 
-export async function listEvents(input: z.infer<typeof listEventsSchema>) {
+export async function listEvents(caller: AuthenticatedAgent, input: z.infer<typeof listEventsSchema>) {
+  await requireProject(pool, caller, input.project_id, "observe");
   const limit = input.limit ?? 100;
   const params: unknown[] = [input.project_id, input.since_seq ?? 0, limit];
 

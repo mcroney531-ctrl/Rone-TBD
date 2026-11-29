@@ -2,6 +2,7 @@ import { z } from "zod";
 import { withTransaction } from "../db.js";
 import { newId } from "../id.js";
 import { checkIdempotency, hashPayload, resolveConflictingKey } from "../idempotency.js";
+import { canReceive, isRestricted, missing, requireProject, ToolNotPermittedError } from "../authz.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 
@@ -35,10 +36,43 @@ export async function sendMessage(
   if (Boolean(input.to_agent_id) === Boolean(input.broadcast)) {
     throw new Error("exactly one of to_agent_id or broadcast must be set");
   }
+  // R6: restricted agents send direct messages only.
+  if (input.broadcast && isRestricted(caller)) {
+    throw new ToolNotPermittedError();
+  }
 
   const requestHash = hashPayload(input);
 
   return withTransaction(async (client) => {
+    let projectId = input.project_id;
+    let threadId: string;
+    const messageId = newId();
+
+    if (input.reply_to) {
+      const parentResult = await client.query(
+        `select project_id, thread_id from messages where message_id = $1`,
+        [input.reply_to]
+      );
+      if (parentResult.rowCount === 0) {
+        throw missing(caller, "reply_to message not found");
+      }
+      const parent = parentResult.rows[0];
+      // R6: authorize against the parent's project BEFORE comparing it with
+      // the input, so a mismatch error can't reveal another project's thread.
+      await requireProject(client, caller, parent.project_id, "participate");
+      if (input.project_id && input.project_id !== parent.project_id) {
+        throw new ThreadMismatchError();
+      }
+      projectId = parent.project_id;
+      threadId = parent.thread_id;
+    } else {
+      // R6: before ensureProject, so a restricted agent can never create a project.
+      await requireProject(client, caller, projectId, "participate");
+      threadId = messageId;
+    }
+
+    // Authorization runs before the idempotency fast path, so a replay can't
+    // hand back a message from a project the caller has since lost access to.
     const existing = await checkIdempotency(
       client,
       "messages",
@@ -56,26 +90,8 @@ export async function sendMessage(
       };
     }
 
-    let projectId = input.project_id;
-    let threadId: string;
-    const messageId = newId();
-
-    if (input.reply_to) {
-      const parentResult = await client.query(
-        `select project_id, thread_id from messages where message_id = $1`,
-        [input.reply_to]
-      );
-      if (parentResult.rowCount === 0) {
-        throw new Error("reply_to message not found");
-      }
-      const parent = parentResult.rows[0];
-      if (input.project_id && input.project_id !== parent.project_id) {
-        throw new ThreadMismatchError();
-      }
-      projectId = parent.project_id;
-      threadId = parent.thread_id;
-    } else {
-      threadId = messageId;
+    if (input.to_agent_id && !(await canReceive(client, input.to_agent_id, projectId))) {
+      throw new Error("recipient_not_permitted");
     }
 
     await ensureProject(client, projectId);
@@ -119,9 +135,15 @@ export async function sendMessage(
     // must not retroactively inherit old broadcasts.
     let recipientIds: string[];
     if (input.broadcast) {
+      // R6: restricted agents only hear broadcasts in projects they participate in.
       const agentsResult = await client.query(
-        `select agent_id from agents where agent_id != $1`,
-        [caller.agentId]
+        `select a.agent_id from agents a
+          where a.agent_id != $1
+            and (a.scope <> 'restricted'
+                 or exists (select 1 from agent_project_access apa
+                             where apa.agent_id = a.agent_id and apa.project_id = $2
+                               and apa.access = 'participate'))`,
+        [caller.agentId, projectId]
       );
       recipientIds = agentsResult.rows.map((r) => r.agent_id as string);
     } else {

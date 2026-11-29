@@ -2,6 +2,7 @@ import { z } from "zod";
 import { withTransaction } from "../db.js";
 import { recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
+import { isRestricted, requireProject, requireWriteScope } from "../authz.js";
 
 export const getInboxSchema = z.object({
   project_id: z.string().min(1).optional(),
@@ -24,8 +25,19 @@ export async function getInbox(caller: AuthenticatedAgent, input: GetInboxInput)
     const params: unknown[] = [caller.agentId];
     let projectFilter = "";
     if (input.project_id) {
+      await requireProject(client, caller, input.project_id, "participate");
       params.push(input.project_id);
       projectFilter = `and m.project_id = $${params.length}`;
+    } else {
+      requireWriteScope(caller);
+    }
+    // R6: a restricted agent's inbox is limited to projects it CURRENTLY
+    // participates in. Receipts delivered before access was removed stay in
+    // the table but are invisible and untouched.
+    if (isRestricted(caller)) {
+      projectFilter += ` and exists (select 1 from agent_project_access apa
+                                      where apa.agent_id = $1 and apa.project_id = m.project_id
+                                        and apa.access = 'participate')`;
     }
     params.push(limit);
 

@@ -18,6 +18,10 @@ export interface AuthenticatedAgent {
   displayName: string;
   kind: string;
   credentialId: string;
+  /** R6: 'restricted' agents only reach projects in agent_project_access. Missing = 'all'. */
+  scope?: "all" | "restricted";
+  /** Set only for OAuth-authenticated callers; can only narrow access (see authz.ts). */
+  oauthScopes?: string[];
 }
 
 export class AuthError extends Error {}
@@ -35,7 +39,7 @@ export async function authenticate(
   const tokenHash = hashToken(token);
 
   const result = await pool.query(
-    `select c.credential_id, a.agent_id, a.display_name, a.kind
+    `select c.credential_id, a.agent_id, a.display_name, a.kind, a.scope
        from agent_credentials c
        join agents a on a.agent_id = c.agent_id
       where c.token_hash = $1
@@ -58,5 +62,6 @@ export async function authenticate(
     displayName: row.display_name,
     kind: row.kind,
     credentialId: row.credential_id,
+    scope: row.scope,
   };
 }

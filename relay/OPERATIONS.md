@@ -22,7 +22,7 @@ Application backstops (`src/db.ts`): pool acquisition timeout 10 s, `lock_timeou
 The `get_message` pool-deadlock fix ships separately on `claude/relay-hotfix-get-message-pool` and doesn't need any of this.
 
 1. **Owner approval** for the deploy itself.
-2. **Production Postgres version** is known and compatible. All testing so far ran on Postgres 16.
+2. **Production Postgres version.** Production runs **Postgres 18** (checked 2026-11-29). Local testing so far ran on Postgres 16, so run the rehearsal in item 4, plus `raceTest.ts`, on Postgres 18 (the staging environment) before deploying.
 3. **Sequence state.** In production, check `select increment_by, cache_size, cycle, last_value from pg_sequences where sequencename = 'events_seq_seq'` and `select max(seq) from events`. Migration 006 checks the same conditions and refuses if they fail. Look first so a refusal isn't a surprise.
 4. **Rehearsal.** Restore a copy of production into a throwaway database. Run `npm run migrate`, then `raceTest.ts`, `poolSaturationTest.ts` and the three contract tests against it.
 5. **Order.** Railway's start command is `npm run migrate && npm start`, so 006 runs automatically when the new deployment starts, before it serves traffic. The new code needs no schema change to run, but the commit-order guarantee only exists once 006 is applied.
@@ -30,3 +30,14 @@ The `get_message` pool-deadlock fix ships separately on `claude/relay-hotfix-get
 7. **006 has no down-migration.** If it ever had to be reversed, restore the column default (`alter table events alter column seq set default nextval(pg_get_serial_sequence('events','seq'))`), drop the trigger and function, and delete the `schema_migrations` row. Do that only with the owner's approval.
 8. **Quiet window.** 006 takes a brief `ACCESS EXCLUSIVE` lock on `events` to drop the column default, bounded by `lock_timeout`. If it times out, re-run it. Nothing is left half-applied.
 9. **After deploy:** `whoami` and a send/read round trip from one identity, plus a check of the Railway logs for lock-timeout errors.
+
+## Pre-deploy checklist: R6 (`claude/relay-r6`)
+
+R6 adds the project boundary for restricted agents (migration 007, `src/authz.ts`). Everything above still applies; R6 assumes 006 is already in place.
+
+1. **Owner approval** for the deploy itself. Deploying R6 changes nothing for existing identities: every current agent stays `scope = 'all'`, the column's default.
+2. **007 is additive only:** one column with a default, one new table and an index. It doesn't rewrite `events` or take long locks on hot tables. Previously deployed code ignores both, so a rollback of the application leaves a working pair. Verified on 2026-11-29: the pre-R6 server at `08f13d7` served the full R6 test run against a database migrated through 007.
+3. **Tests, on Postgres 18 (staging) before production:** `r6Test.ts` (63 checks), the three contract tests, `raceTest.ts` and `poolSaturationTest.ts`. All pass on Postgres 16 locally as of 2026-11-29.
+4. **Access changes** go through `npm run set-project-access` with database access. There is no HTTP endpoint for it. Grants never create projects, and a change applies to the agent's next request, because access is checked on every call and never cached in a token or session.
+5. **Errors restricted agents see:** `not_found` for anything outside their projects, whether it exists or not; `tool_not_permitted` for tools their level doesn't allow; `recipient_not_permitted` when a message names a restricted recipient without participate access on that project, for any sender.
+6. **Historical delivery grants nothing.** A receipt created while an agent had access stays in the database after access is removed, but `get_inbox`, `get_message`, `get_thread` and `ack_message` stop showing or changing it. That's tested.

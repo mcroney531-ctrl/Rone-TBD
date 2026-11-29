@@ -231,7 +231,7 @@ async function r5OrderedCommit(raw: boolean) {
   ]);
 
   // Tail while W1 is still open.
-  const first = await listEvents({ project_id: project, since_seq: 0, limit: 100 });
+  const first = await listEvents(caller(A), { project_id: project, since_seq: 0, limit: 100 });
   let cursor = Math.max(0, ...first.events.map((e) => e.seq));
   const seen = new Set(first.events.map((e) => e.event_id));
 
@@ -239,7 +239,7 @@ async function r5OrderedCommit(raw: boolean) {
   await w1.end();
   await deadline(label, w2);
 
-  const rest = await listEvents({ project_id: project, since_seq: cursor, limit: 100 });
+  const rest = await listEvents(caller(A), { project_id: project, since_seq: cursor, limit: 100 });
   for (const e of rest.events) { seen.add(e.event_id); cursor = Math.max(cursor, e.seq); }
   const all = await pool.query(`select event_id from events where project_id = $1`, [project]);
   const missed = all.rows.filter((r) => !seen.has(r.event_id)).length;
@@ -257,7 +257,7 @@ async function r5TailerStress() {
   let stop = false;
   const tailer = (async () => {
     while (!stop) {
-      const { events } = await listEvents({ project_id: project, since_seq: cursor, limit: 500 });
+      const { events } = await listEvents(caller(A), { project_id: project, since_seq: cursor, limit: 500 });
       for (const e of events) { seen.add(e.event_id); cursor = Math.max(cursor, e.seq); }
       await sleep(20);
     }
@@ -272,7 +272,7 @@ async function r5TailerStress() {
   });
   await deadline("R5 stress", Promise.all(writers));
   await sleep(200);
-  const { events } = await listEvents({ project_id: project, since_seq: cursor, limit: 500 });
+  const { events } = await listEvents(caller(A), { project_id: project, since_seq: cursor, limit: 500 });
   for (const e of events) seen.add(e.event_id);
   stop = true;
   await tailer;
@@ -296,7 +296,7 @@ async function liveMixedTraffic() {
   const guard = async (f: () => Promise<unknown>) => { try { await f(); } catch (e) { errors.push(String((e as Error).message)); } };
   const stateWriter = async (who: string) => {
     while (Date.now() < until) {
-      const s = await getProjectState({ project_id: project });
+      const s = await getProjectState(caller(A), { project_id: project });
       await guard(() => updateProjectState(caller(who), { project_id: project, expected_version: Number(s.version), patch: { phase: `${who}-${Date.now()}` } }));
     }
   };

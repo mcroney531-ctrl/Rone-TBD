@@ -2,6 +2,7 @@ import { z } from "zod";
 import { withTransaction } from "../db.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
+import { isRestricted, mayCreateProjects, requireUnrestricted, ToolNotPermittedError } from "../authz.js";
 
 const PATCHABLE_FIELDS = [
   "objective",
@@ -42,9 +43,14 @@ export const updateProjectStateSchema = z.object({
   }),
 });
 
-export async function getProjectState(input: z.infer<typeof getProjectStateSchema>) {
+export async function getProjectState(caller: AuthenticatedAgent, input: z.infer<typeof getProjectStateSchema>) {
+  // R6: restricted agents read state through get_project_context instead
+  // (this tool also creates the project as a side effect).
+  if (isRestricted(caller)) throw new ToolNotPermittedError();
   return withTransaction(async (client) => {
-    await ensureProject(client, input.project_id);
+    if (mayCreateProjects(caller)) {
+      await ensureProject(client, input.project_id);
+    }
     const result = await client.query(
       `select * from project_state where project_id = $1`,
       [input.project_id]
@@ -57,6 +63,7 @@ export async function updateProjectState(
   caller: AuthenticatedAgent,
   input: z.infer<typeof updateProjectStateSchema>
 ) {
+  requireUnrestricted(caller);
   if (Object.keys(input.patch).length === 0) {
     throw new Error("patch must set at least one field");
   }

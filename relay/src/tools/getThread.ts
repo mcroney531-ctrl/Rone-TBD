@@ -2,6 +2,7 @@ import { z } from "zod";
 import { withTransaction } from "../db.js";
 import { recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
+import { missing, requireProject, requireUnrestricted } from "../authz.js";
 
 export const getThreadSchema = z.object({
   thread_id: z.string().min(1),
@@ -78,8 +79,17 @@ export async function getThread(caller: AuthenticatedAgent, input: z.infer<typeo
       [input.thread_id]
     );
 
+    if (messagesResult.rowCount === 0) {
+      throw missing(caller, "thread not found");
+    }
+    // A thread lives in exactly one project (send_message enforces it).
+    const level = await requireProject(client, caller, messagesResult.rows[0].project_id, "observe");
+
     const messageIds = messagesResult.rows.map((r) => r.message_id as string);
-    await markPulledForCaller(client, caller.agentId, messageIds);
+    // R6: observe-level reads have no side effects at all.
+    if (level !== "observe") {
+      await markPulledForCaller(client, caller.agentId, messageIds);
+    }
 
     const receiptsResult = await client.query(
       `select message_id, agent_id, state, updated_at
@@ -113,10 +123,13 @@ export async function getMessage(caller: AuthenticatedAgent, input: z.infer<type
       [input.message_id]
     );
     if (messageResult.rowCount === 0) {
-      throw new Error("message not found");
+      throw missing(caller, "message not found");
     }
+    const level = await requireProject(client, caller, messageResult.rows[0].project_id, "observe");
 
-    await markPulledForCaller(client, caller.agentId, [input.message_id]);
+    if (level !== "observe") {
+      await markPulledForCaller(client, caller.agentId, [input.message_id]);
+    }
 
     const receipts = await receiptsFor(client, [input.message_id]);
     const m = messageResult.rows[0];
@@ -125,9 +138,11 @@ export async function getMessage(caller: AuthenticatedAgent, input: z.infer<type
 }
 
 export async function resolveThread(
-  callerAgentId: string,
+  caller: AuthenticatedAgent,
   input: z.infer<typeof resolveThreadSchema>
 ) {
+  requireUnrestricted(caller);
+  const callerAgentId = caller.agentId;
   return withTransaction(async (client) => {
     const projectResult = await client.query(
       `select project_id from messages where thread_id = $1 limit 1`,

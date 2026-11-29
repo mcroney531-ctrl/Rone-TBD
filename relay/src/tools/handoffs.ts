@@ -3,6 +3,7 @@ import { pool, withTransaction } from "../db.js";
 import { checkIdempotency, hashPayload, resolveConflictingKey } from "../idempotency.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
+import { missing, requireProject, requireUnrestricted } from "../authz.js";
 
 export const publishHandoffSchema = z.object({
   project_id: z.string().min(1),
@@ -34,6 +35,7 @@ export async function publishHandoff(
   caller: AuthenticatedAgent,
   input: z.infer<typeof publishHandoffSchema>
 ) {
+  requireUnrestricted(caller);
   const requestHash = hashPayload(input);
 
   return withTransaction(async (client) => {
@@ -95,17 +97,19 @@ export async function publishHandoff(
   });
 }
 
-export async function getHandoff(input: z.infer<typeof getHandoffSchema>) {
+export async function getHandoff(caller: AuthenticatedAgent, input: z.infer<typeof getHandoffSchema>) {
   const result = await pool.query(`select * from handoffs where handoff_id = $1`, [
     input.handoff_id,
   ]);
   if (result.rowCount === 0) {
-    throw new Error("handoff not found");
+    throw missing(caller, "handoff not found");
   }
+  await requireProject(pool, caller, result.rows[0].project_id, "observe");
   return result.rows[0];
 }
 
-export async function listHandoffs(input: z.infer<typeof listHandoffsSchema>) {
+export async function listHandoffs(caller: AuthenticatedAgent, input: z.infer<typeof listHandoffsSchema>) {
+  await requireProject(pool, caller, input.project_id, "observe");
   const limit = input.limit ?? 50;
   const params: unknown[] = [input.project_id];
   let cursorClause = "";
