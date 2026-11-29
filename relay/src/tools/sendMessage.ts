@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { withTransaction } from "../db.js";
+import { withTransaction, seqNumber } from "../db.js";
 import { newId } from "../id.js";
 import { checkIdempotency, hashPayload, resolveConflictingKey } from "../idempotency.js";
 import { canReceive, isRestricted, missing, requireProject, ToolNotPermittedError } from "../authz.js";
@@ -85,7 +85,7 @@ export async function sendMessage(
       return {
         message_id: existing.message_id as string,
         thread_id: existing.thread_id as string,
-        seq: Number(existing.seq),
+        seq: seqNumber(existing.seq),
         replayed: true,
       };
     }
@@ -125,7 +125,7 @@ export async function sendMessage(
       return {
         message_id: winner.message_id as string,
         thread_id: winner.thread_id as string,
-        seq: Number(winner.seq),
+        seq: seqNumber(winner.seq),
         replayed: true,
       };
     }
@@ -173,7 +173,7 @@ export async function sendMessage(
     return {
       message_id: messageId,
       thread_id: threadId,
-      seq: Number(seqResult.rows[0].seq),
+      seq: seqNumber(seqResult.rows[0].seq),
       replayed: false,
     };
   });

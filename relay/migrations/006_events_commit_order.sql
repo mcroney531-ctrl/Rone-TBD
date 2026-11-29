@@ -24,12 +24,25 @@
 -- A per-session cache (CACHE > 1) hands out values that skip the lock's
 -- ordering; a sequence behind max(seq) would put new events behind cursors
 -- that consumers have already passed. Refuse to migrate rather than guess.
+--
+-- Order matters. The table lock comes first and is held until this migration
+-- commits (the runner wraps each file in one transaction), so no writer can
+-- insert between the check and the trigger taking over. That includes a
+-- writer that started before the migration and has not committed yet: LOCK
+-- waits for it. Sequence maintenance (setval / ALTER SEQUENCE) is not blocked
+-- by a table lock; it must not run during this migration (OPERATIONS.md).
+lock table events in access exclusive mode;
+
 do $$
 declare
   seq_name text := pg_get_serial_sequence('events', 'seq');
   s record;
   max_seq bigint;
+  cur_last bigint;
+  cur_called boolean;
   next_val bigint;
+  -- seq is serialized to clients as a JavaScript number: stay well inside 2^53.
+  safe_limit constant bigint := 9007199254740991 - 1000000000;
 begin
   if seq_name is null then
     raise exception 'events.seq has no owned sequence';
@@ -45,10 +58,20 @@ begin
   if s.cycle then
     raise exception 'events seq cycles; expected no cycle';
   end if;
+  -- The sequence's own state, read without consuming a value. pg_sequences.last_value
+  -- is null until the sequence has issued a value, and after setval(..., false); the
+  -- relation always has last_value and is_called. Uncalled: the next value IS last_value.
+  execute format('select last_value, is_called from %s', seq_name::regclass) into cur_last, cur_called;
+  next_val := case when cur_called then cur_last + s.increment_by else cur_last end;
   select coalesce(max(seq), 0) into max_seq from events;
-  next_val := coalesce(s.last_value + 1, s.start_value);
   if next_val <= max_seq then
     raise exception 'events seq next value % is not above stored max %', next_val, max_seq;
+  end if;
+  if next_val > safe_limit or max_seq > safe_limit then
+    raise exception 'events seq % is too close to 2^53 for exact client cursors', greatest(next_val, max_seq);
+  end if;
+  if s.max_value < next_val + 1000000 then
+    raise exception 'events seq max_value % leaves too little headroom above %', s.max_value, next_val;
   end if;
 end;
 $$;

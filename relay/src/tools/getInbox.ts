@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { withTransaction } from "../db.js";
+import { withTransaction, seqNumber } from "../db.js";
 import { recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 import { isRestricted, requireProject, requireWriteScope } from "../authz.js";
@@ -85,7 +85,7 @@ export async function getInbox(caller: AuthenticatedAgent, input: GetInboxInput)
         to_agent_id: r.to_agent_id,
         broadcast: r.broadcast,
         body: r.body,
-        seq: Number(r.seq),
+        seq: seqNumber(r.seq),
         created_at: r.created_at,
         receipt_state: pendingIds.includes(r.message_id) ? "pulled" : r.state,
       })),
