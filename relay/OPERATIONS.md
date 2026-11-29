@@ -52,6 +52,17 @@ Staging is the separate Railway project `agent-relay-staging`: its own Postgres 
 | 2026-11-29 | `08f13d7` (R4/R5) | PG 18.7 | 001–006 from empty | 10/10 | 17/17 | 5/5 | 23/23 | 5/5 | not at this commit |
 | 2026-11-29 | `18b659e` (R6) | PG 18.7 | 001–007 from empty | 10/10 | 17/17 | 5/5 | 23/23 | 5/5 | 63/63 |
 
-Upgrade rehearsal: the staging relay was moved from `196b2b3` (the code production runs) to `18b659e` on a database already at 005. It applied 006 and 007 in about 50 ms and passed its health check.
+Upgrade rehearsal: the staging relay was moved from `196b2b3` (the code production runs) to `18b659e` on a database already at 005. It applied 006 and 007 in about 50 ms and passed its health check. That shows the upgrade path works on Postgres 18. It doesn't show how the migrations behave on production's data volume and history: staging had almost no rows. **The rehearsal against a restored copy of production (R4/R5 checklist item 4) is still an open deployment gate.**
 
 Staging identities (staging only, never used in production): `stg-claude-a` and `stg-claude-b` (unrestricted, one bearer credential each), and `stg-gpt` (restricted, kind `gpt`, no credential yet, `participate` on project `fs-staging`). Tokens were generated outside Railway, and only their SHA-256 hashes were sent to staging. Before inserting anything, the seed step checked the target: the staging project, server version 18, database `railway`, 7 migrations, no existing agents.
+
+### Staging credentials: rotation, not storage
+
+Staging bearer tokens are disposable. Nothing depends on keeping a copy. If the plaintext is lost or suspected exposed, mint new tokens and reseed; the previous `staging-seed` credentials for those agents are revoked in the same transaction.
+
+1. Locally: `node ops/mint-staging-tokens.mjs <outfile> stg-claude-a stg-claude-b`. This writes the plaintext to `<outfile>` (mode 600; keep it in a password manager if you want it to outlive the machine) and prints a `SEED_HASHES` value.
+2. On the staging `suite-runner` service, set `SEED_HASHES` to that value and `SUITE_B64` to `base64 -w0 ops/staging-seed.sh`. The service redeploys and runs the seed step once, then exits.
+3. Check the `SEED` lines in its log. It refuses to run outside `agent-relay-staging`, against any host other than `postgres.railway.internal`, on anything but Postgres 18, or on a database that isn't migrated through 007. It logs the target before writing.
+4. Set `SEED_HASHES` back to empty, and `SUITE_B64` back to `ops/staging-suite.sh`.
+
+Only hashes ever reach Railway. Production credentials are never created this way.
