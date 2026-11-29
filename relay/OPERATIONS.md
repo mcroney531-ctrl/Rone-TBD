@@ -66,3 +66,38 @@ Staging bearer tokens are disposable. Nothing depends on keeping a copy. If the 
 4. Set `SEED_HASHES` back to empty, and `SUITE_B64` back to `ops/staging-suite.sh`.
 
 Only hashes ever reach Railway. Production credentials are never created this way.
+
+## OAuth front door (`claude/relay-oauth`, migration 008)
+
+Off unless `OAUTH_ENABLED=true`. With it off, `/authorize`, `/token`, `/register`, `/revoke`, `/.well-known/*` and `/owner/*` don't exist, and OAuth access tokens are rejected. Bearer agents are unaffected either way.
+
+**Configuration** (all required when enabled; startup refuses otherwise):
+
+| Variable | Value |
+|---|---|
+| `OAUTH_BASE_URL` | The relay's public https origin, e.g. the staging domain |
+| `OAUTH_AGENT_ID` | The one agent every grant resolves to (`stg-gpt` on staging). It must exist and be `scope = 'restricted'`; startup refuses otherwise, and requests fail closed if it's ever unrestricted. |
+| `OAUTH_FINGERPRINT_KEY` | 32+ random characters; keys the `x-openai-session` fingerprints. Sealed variable. |
+| `OAUTH_REDIRECT_HOSTS` | Default `chatgpt.com`. Exact hosts a registered client may redirect to. |
+| `OAUTH_REFRESH_REUSE` | Default `strict`. See below. |
+| `OAUTH_OWNER_RATE_LIMIT` | Default 120 requests per 15 minutes per address on `/owner`. |
+
+**Enabling, in order:**
+1. Deploy with the flag off and confirm 008 applied.
+2. Mint an enrollment code: `npm run owner-code enroll` (database access required; single use, 15 minutes).
+3. Set the variables above and `OAUTH_ENABLED=true`. Check the log for `oauth enabled for agent …`.
+4. Open `<base>/owner/enroll`, enter the code, and create a passkey on each device you'll approve from.
+5. Add the connector in ChatGPT with `<base>/mcp`. Consent opens `<base>/owner/consent` and needs a passkey every time, including reconnects.
+
+**Revoking:** use the owner page (`<base>/owner/`, passkey sign-in) for one grant or all. If the page is unavailable, `npm run oauth-grants revoke-all`. Either takes effect on the next request.
+
+**Recovery** (lost passkeys): `npm run owner-code recover`, then enroll at `/owner/enroll`. This revokes every existing passkey and owner session.
+
+**Refresh reuse policy: strict, with evidence.** With five concurrent refreshes of one token, exactly one rotation succeeds. Under `strict`, the others count as reuse and end the grant, so ChatGPT would show "connection expired" and need a passkey reconnect. The OAuth spike saw 16 sequential refreshes and no concurrent ones. Staging tracks `refresh_count` and `last_refresh_at` per grant. If live use shows concurrent refreshes ending grants, the documented alternative is `OAUTH_REFRESH_REUSE=reject_only` (refuse the duplicate, keep the grant). That's a separate decision; it's not the default.
+
+**Rollback:**
+- 008 is additive. The R6 application (`a065d0f`) passes its contract, R6 and pool tests on a 008 database (verified 2026-11-29).
+- Rolling back to code without OAuth disables OAuth logins, but restricted bearer credentials are unaffected.
+- Rolling back past R6 is a different matter: first revoke OAuth grants (`npm run oauth-grants revoke-all`) and turn the flag off, as the R6 checklist says.
+
+**Not yet done:** the live ChatGPT validation on staging (needs the flag on there, which is a separate approval), dual independent review of this branch, and the production-data migration rehearsal.
