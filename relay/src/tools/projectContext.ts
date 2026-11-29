@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { withTransaction } from "../db.js";
+import { withTransaction, seqNumber } from "../db.js";
 import { ensureProject } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 
@@ -77,7 +77,7 @@ export async function getProjectContext(
       caller_agent_id: caller.agentId,
       caller_display_name: caller.displayName,
       project_state_version: Number(stateResult.rows[0].version),
-      event_seq_high_watermark: Number(highWatermarkResult.rows[0].high_watermark),
+      event_seq_high_watermark: seqNumber(highWatermarkResult.rows[0].high_watermark ?? 0),
       project_state: stateResult.rows[0],
       recent_handoffs: handoffsResult.rows,
       unresolved_threads: unresolvedThreadsResult.rows,

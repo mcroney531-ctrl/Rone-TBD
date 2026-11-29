@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { withTransaction } from "../db.js";
+import { withTransaction, seqNumber } from "../db.js";
 import { recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 
@@ -95,7 +95,7 @@ export async function getThread(caller: AuthenticatedAgent, input: z.infer<typeo
     return {
       messages: messagesResult.rows.map((m) => ({
         ...m,
-        seq: Number(m.seq),
+        seq: seqNumber(m.seq),
         receipts: receiptsResult.rows.filter((r) => r.message_id === m.message_id),
       })),
       resolved: resolution.rowCount ? resolution.rows[0] : null,
@@ -120,7 +120,7 @@ export async function getMessage(caller: AuthenticatedAgent, input: z.infer<type
 
     const receipts = await receiptsFor(client, [input.message_id]);
     const m = messageResult.rows[0];
-    return { ...m, seq: Number(m.seq), receipts };
+    return { ...m, seq: seqNumber(m.seq), receipts };
   });
 }
 

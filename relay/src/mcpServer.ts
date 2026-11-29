@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AuthenticatedAgent } from "./auth.js";
+import { RelayDbError, RETRYABLE_SQLSTATES } from "./db.js";
 import { sendMessage, sendMessageSchema } from "./tools/sendMessage.js";
 import { getInbox, getInboxSchema } from "./tools/getInbox.js";
 import { ackMessage, ackMessageSchema } from "./tools/ackMessage.js";
@@ -34,8 +35,28 @@ function json(data: unknown) {
 }
 
 function errorResult(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
-  return { content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }], isError: true };
+  const body = toErrorBody(err);
+  return { content: [{ type: "text" as const, text: JSON.stringify(body) }], isError: true };
+}
+
+/**
+ * Stable error shapes for contention and connection failures, so callers can tell
+ * "definitely not written, safe to retry" from "may have been written, retry only
+ * with the same idempotency key". Everything else keeps its message.
+ */
+function toErrorBody(err: unknown): Record<string, unknown> {
+  if (err instanceof RelayDbError) {
+    return err.committed === false
+      ? { error: err.code, retryable: true, committed: false, reason: err.reason }
+      : { error: err.code, retryable: true, committed: "unknown", reason: err.reason,
+          hint: "the write may have succeeded; retry with the same idempotency_key to get its result" };
+  }
+  // A contention or connection failure outside a transaction (a plain read) did not write anything.
+  const code = (err as { code?: string })?.code;
+  if (code && RETRYABLE_SQLSTATES.has(code)) {
+    return { error: "retryable_not_committed", retryable: true, committed: false, reason: code };
+  }
+  return { error: err instanceof Error ? err.message : String(err) };
 }
 
 /**

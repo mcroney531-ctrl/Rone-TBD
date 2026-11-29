@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { pool } from "../db.js";
+import { pool, seqNumber } from "../db.js";
 
 export const listEventsSchema = z.object({
   project_id: z.string().min(1),
-  since_seq: z.number().int().nonnegative().optional(),
+  since_seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   limit: z.number().int().positive().max(500).optional(),
 });
 
@@ -21,6 +21,6 @@ export async function listEvents(input: z.infer<typeof listEventsSchema>) {
   );
 
   return {
-    events: result.rows.map((r) => ({ ...r, seq: Number(r.seq) })),
+    events: result.rows.map((r) => ({ ...r, seq: seqNumber(r.seq) })),
   };
 }
