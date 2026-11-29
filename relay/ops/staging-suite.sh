@@ -4,6 +4,9 @@ SHA="${RAILWAY_GIT_COMMIT_SHA:-unknown}"
 echo "SUITE start commit=$SHA project=${RAILWAY_PROJECT_NAME:-?} env=${RAILWAY_ENVIRONMENT_NAME:-?}"
 if [ "${RAILWAY_PROJECT_NAME:-}" != "agent-relay-staging" ] && [ "${SUITE_LOCAL:-}" != "1" ]; then echo "SUITE ABORT: not the staging project"; exit 1; fi
 case "$PG_ADMIN_URL" in *postgres.railway.internal*|*localhost*) ;; *) echo "SUITE ABORT: unexpected database host"; exit 1;; esac
+# Local runs rebuild from scratch: tsc never deletes outputs, and a stale compiled test
+# from another branch would otherwise run (and pass or fail) against this commit.
+if [ "${SUITE_LOCAL:-}" = "1" ]; then rm -rf dist && npx tsc -p tsconfig.json || { echo "SUITE ABORT: build failed"; exit 1; }; fi
 DB="suite_$(echo "$SHA" | cut -c1-7)_$(date +%s)"
 BASE="${PG_ADMIN_URL%/*}"
 node -e '
@@ -14,6 +17,7 @@ await c.query("create database "+process.argv[1]);console.log("SUITE created thr
 export DATABASE_URL="$BASE/$DB"
 npm run migrate 2>&1 | sed 's/^/SUITE migrate: /'
 PORT=3999 node dist/index.js > /tmp/server.log 2>&1 &
+SERVER_PID=$!
 sleep 3
 eval "$(node -e '
 const {randomBytes,createHash}=require("crypto");const pg=require("pg");
@@ -33,7 +37,7 @@ for t in acceptanceTest testNewTools concurrencyTest raceTest poolSaturationTest
   grep '^FAIL' "/tmp/$t.log" | sed "s/^/SUITE $t /"
   [ $rc -ne 0 ] && TOTAL_FAIL=$((TOTAL_FAIL+1))
 done
-kill %1 2>/dev/null
+kill "$SERVER_PID" 2>/dev/null   # by PID: job specs like %1 do nothing in a non-interactive shell
 echo "SUITE server log errors: $(grep -ci 'error' /tmp/server.log)"
 echo "SUITE DONE commit=$SHA failed_suites=$TOTAL_FAIL"
 node -e 'const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();await c.query("drop database "+process.argv[1]+" with (force)");console.log("SUITE dropped "+process.argv[1]);await c.end()})()' "$DB"
