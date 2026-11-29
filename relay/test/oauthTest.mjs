@@ -1,0 +1,527 @@
+/**
+ * OAuth front-door acceptance test. Runs the real server as a child process with
+ * OAUTH_ENABLED=true against a throwaway database, drives passkey enrollment and
+ * consent in Chromium with a virtual WebAuthn authenticator, and exercises every
+ * token path over HTTP. It then repeats the simulated-OAuth R6 cases through the
+ * real authentication path, and finishes by scanning the server's logs for secrets.
+ *
+ *   RELAY_OAUTH_TEST=1 DATABASE_URL=postgres://.../throwaway node test/oauthTest.mjs
+ */
+import { spawn } from "node:child_process";
+import http from "node:http";
+import { createRequire } from "node:module";
+import { createHash, randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import pg from "pg";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+if (process.env.RELAY_OAUTH_TEST !== "1" || !process.env.DATABASE_URL) {
+  console.error("refusing to run: set RELAY_OAUTH_TEST=1 and a throwaway DATABASE_URL");
+  process.exit(2);
+}
+const require = createRequire(import.meta.url);
+const { chromium } = require("playwright");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DB = process.env.DATABASE_URL;
+const PORT = 3970 + Math.floor(Math.random() * 20);
+const BASE = `http://localhost:${PORT}`;
+const RESOURCE = `${BASE}/mcp`;
+const CB = `http://localhost:${PORT + 100}/cb`;
+const run = randomBytes(3).toString("hex");
+const GPT = `oa-gpt-${run}`, A = `oa-claude-${run}`, P = `oa-allowed-${run}`, PO = `oa-observe-${run}`, Q = `oa-forbidden-${run}`, Z = `oa-nonexistent-${run}`;
+const db = new pg.Pool({ connectionString: DB });
+const secrets = new Set();          // every secret value the test sees; none may appear in server logs
+const keep = (v) => { if (v && String(v).length >= 12) secrets.add(String(v)); return v; };
+
+let failures = 0;
+function check(cond, label, detail) {
+  console.log(`${cond ? "ok  " : "FAIL"} ${label}${detail !== undefined ? "  " + JSON.stringify(detail).slice(0, 200) : ""}`);
+  if (!cond) failures += 1;
+}
+setTimeout(() => { console.log("FAIL watchdog: suite exceeded 240 s"); process.exit(1); }, 240_000).unref();
+
+// ---------- server ----------
+let serverLog = "";
+const children = new Set();
+process.on("exit", () => { for (const c of children) try { c.kill(); } catch {} });
+function startServer(extraEnv = {}, port = PORT) {
+  const child = spawn(process.execPath, ["dist/index.js"], {
+    cwd: ROOT,
+    env: { ...process.env, PORT: String(port), DATABASE_URL: DB, OAUTH_ENABLED: "true", OAUTH_BASE_URL: `http://localhost:${port}`, OAUTH_AGENT_ID: GPT,
+      OAUTH_ALLOW_LOOPBACK_REDIRECTS: "1", OAUTH_FINGERPRINT_KEY: "test-fingerprint-key-0123456789abcdef", OAUTH_OWNER_RATE_LIMIT: "5000", ...extraEnv },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  children.add(child);
+  const done = new Promise((resolve) => child.on("exit", (code, signal) => { serverLog += `\n[server pid ${child.pid} exited code=${code} signal=${signal}]\n`; resolve(code); }));
+  child.stdout.on("data", (d) => (serverLog += d));
+  child.stderr.on("data", (d) => (serverLog += d));
+  return { child, done, ready: waitFor(`http://localhost:${port}/healthz`, done) };
+}
+async function waitFor(url, exited) {
+  for (let i = 0; i < 100; i++) {
+    const gone = await Promise.race([exited.then(() => true), new Promise((r) => setTimeout(() => r(false), 100))]);
+    if (gone) return false;
+    try { if ((await fetch(url)).ok) return true; } catch { /* not up yet */ }
+  }
+  return false;
+}
+
+// ---------- HTTP helpers ----------
+const form = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v !== undefined)).toString();
+async function token(body) {
+  const r = await fetch(`${BASE}/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form(body) });
+  const j = await r.json().catch(() => ({}));
+  keep(j.access_token); keep(j.refresh_token);
+  return { status: r.status, ...j };
+}
+async function mcpRaw(accessToken, method, params, headers = {}) {
+  const r = await fetch(RESOURCE, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}), ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  const text = await r.text();
+  let body; try { body = JSON.parse(text.includes("data:") ? text.split("data:").pop() : text); } catch { body = text; }
+  return { status: r.status, www: r.headers.get("www-authenticate"), body };
+}
+async function tool(accessToken, name, args, headers) {
+  const r = await mcpRaw(accessToken, "tools/call", { name, arguments: args }, headers);
+  if (r.status !== 200) return { http: r.status, www: r.www, error: r.body?.error };
+  const res = r.body?.result;
+  const parsed = JSON.parse(res?.content?.[0]?.text ?? "{}");
+  return res?.isError ? { http: 200, error: parsed.error } : { http: 200, ok: true, data: parsed };
+}
+const pkce = () => { const verifier = keep(randomBytes(32).toString("base64url")); return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") }; };
+
+// ---------- browser with a virtual passkey ----------
+let browser, context, page, cdp, authenticatorId;
+async function newAuthenticator() {
+  const r = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+  return r.authenticatorId;
+}
+// A real callback server: Playwright's route interception doesn't see 302 redirect hops.
+let callbackWaiter = null;
+const callbackServer = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "text/plain" }); res.end("callback");
+  if (callbackWaiter) { const w = callbackWaiter; callbackWaiter = null; w(`http://localhost:${PORT + 100}${req.url}`); }
+});
+async function captureCallback(action) {
+  const got = new Promise((resolve) => (callbackWaiter = resolve));
+  await action();
+  const raw = await Promise.race([got, new Promise((r) => setTimeout(() => r(null), 15000))]);
+  if (!raw) { callbackWaiter = null; const m = await page.textContent("#msg").catch(() => "?"); throw new Error(`no callback within 15 s; page=${page.url()} msg=${m}`); }
+  const url = new URL(raw);
+  await page.waitForURL((u) => u.pathname === "/cb", { timeout: 5000 }).catch(() => {});
+  keep(url.searchParams.get("code"));
+  return url;
+}
+async function authorize(client, { scope = "relay.read relay.write", level = "participate", resource = RESOURCE, state = "st-" + run } = {}) {
+  const { verifier, challenge } = pkce();
+  const u = new URL(`${BASE}/authorize`);
+  Object.entries({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", scope, state, resource })
+    .forEach(([k, v]) => v !== undefined && u.searchParams.set(k, v));
+  const cb = await captureCallback(async () => {
+    await page.goto(u.href);
+    if (!page.url().includes("/owner/consent")) return; // error redirect straight back to the client
+    keep(new URL(page.url()).searchParams.get("request"));
+    await page.waitForSelector("#ok");
+    await page.check(`input[value=${level}]`);
+    await page.click("#ok");
+  });
+  return { code: cb.searchParams.get("code"), error: cb.searchParams.get("error"), state: cb.searchParams.get("state"), verifier };
+}
+async function login(client) {
+  const a = await authorize(client);
+  const t = await token({ grant_type: "authorization_code", code: a.code, code_verifier: a.verifier, client_id: client.client_id, redirect_uri: CB, resource: RESOURCE });
+  return t;
+}
+
+async function main() {
+  // ---------- seed ----------
+  await db.query(`insert into agents (agent_id, display_name, kind, scope) values ($1, $1, 'gpt', 'restricted')`, [GPT]);
+  await db.query(`insert into agents (agent_id, display_name, kind) values ($1, $1, 'claude')`, [A]);
+  const bearerA = keep(randomBytes(32).toString("base64url"));
+  await db.query(`insert into agent_credentials (agent_id, token_hash, label) values ($1, $2, 'oauth-test')`, [A, createHash("sha256").update(bearerA).digest("hex")]);
+  for (const p of [P, PO, Q]) { await db.query(`insert into projects (project_id) values ($1)`, [p]); await db.query(`insert into project_state (project_id) values ($1)`, [p]); }
+  await db.query(`insert into agent_project_access (agent_id, project_id, access, granted_by) values ($1, $2, 'participate', 't'), ($1, $3, 'observe', 't')`, [GPT, P, PO]);
+
+  // ---------- startup refusals (fail closed) ----------
+  await db.query(`update agents set scope = 'all' where agent_id = $1`, [GPT]);
+  const bad1 = startServer({}, PORT + 1);
+  check((await bad1.done) !== 0 && /must be scope=restricted/.test(serverLog), "startup refuses OAuth for an unrestricted agent");
+  await db.query(`update agents set scope = 'restricted' where agent_id = $1`, [GPT]);
+  const bad2 = startServer({ OAUTH_AGENT_ID: "nobody-" + run }, PORT + 2);
+  check((await bad2.done) !== 0 && /does not exist/.test(serverLog), "startup refuses OAuth for a missing agent");
+  const bad3 = startServer({ OAUTH_FINGERPRINT_KEY: "" }, PORT + 3);
+  check((await bad3.done) !== 0, "startup refuses OAuth without a fingerprint key");
+
+  const srv = startServer();
+  check(await srv.ready, "server starts with OAuth enabled");
+
+  // ---------- discovery ----------
+  const anon = await mcpRaw(undefined, "tools/list", {});
+  check(anon.status === 401 && /resource_metadata=".*oauth-protected-resource\/mcp"/.test(anon.www ?? ""), "401 without a token points at resource metadata", anon.www);
+  const prm = await (await fetch(`${BASE}/.well-known/oauth-protected-resource/mcp`)).json();
+  const asm = await (await fetch(`${BASE}/.well-known/oauth-authorization-server`)).json();
+  check(prm.resource === RESOURCE && asm.code_challenge_methods_supported?.includes("S256") && !!asm.registration_endpoint, "metadata: resource, S256 PKCE, dynamic registration", { resource: prm.resource });
+  check(JSON.stringify(asm.scopes_supported) === JSON.stringify(["relay.read", "relay.write"]), "metadata advertises exactly relay.read and relay.write");
+
+  // ---------- dynamic client registration ----------
+  const register = async (meta) => { const r = await fetch(`${BASE}/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(meta) }); return { status: r.status, ...(await r.json().catch(() => ({}))) }; };
+  const client = await register({ client_name: "ChatGPT-test", redirect_uris: [CB], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
+  check(client.status === 201 && !client.client_secret, "DCR: public client registered, no secret issued", { status: client.status });
+  check((await register({ client_name: "x", redirect_uris: ["https://evil.example/cb"], token_endpoint_auth_method: "none" })).status === 400, "DCR: redirect to a non-allowlisted host refused (400)");
+  check((await register({ client_name: "x", redirect_uris: ["http://evil.example/cb"], token_endpoint_auth_method: "none" })).status === 400, "DCR: plain-http non-loopback redirect refused (400)");
+  check((await register({ client_name: "x", redirect_uris: [CB], token_endpoint_auth_method: "client_secret_basic" })).status === 400, "DCR: confidential client refused (400)");
+
+  // ---------- browser ----------
+  await new Promise((r) => callbackServer.listen(PORT + 100, r));
+  browser = await chromium.launch();
+  context = await browser.newContext();
+  page = await context.newPage();
+  cdp = await context.newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+
+  // No passkey yet: consent cannot be approved by anyone.
+  {
+    const { challenge } = pkce();
+    const u = `${BASE}/authorize?` + form({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", scope: "relay.read", state: "s" });
+    await page.goto(u);
+    const req = keep(new URL(page.url()).searchParams.get("request"));
+    const opt = await fetch(`${BASE}/owner/consent/options`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "observe" }) });
+    check(opt.status === 409, "before enrollment, consent can't even start (no passkey enrolled)", opt.status);
+  }
+
+  // ---------- enrollment ----------
+  const mint = async (purpose) => {
+    const out = await new Promise((resolve) => { let o = ""; const c = spawn(process.execPath, ["dist/scripts/ownerCode.js", purpose], { cwd: ROOT, env: { ...process.env, DATABASE_URL: DB } }); c.stdout.on("data", (d) => (o += d)); c.on("exit", () => resolve(o)); });
+    return keep(/code \(valid 15 minutes, single use\): (\S+)/.exec(out)?.[1]);
+  };
+  // Concurrent use of one code: two valid registrations race; exactly one may win.
+  {
+    const temp = await newAuthenticator();
+    const raceCode = await mint("enroll");
+    const results = (await page.goto(`${BASE}/owner/enroll`), await page.evaluate(async (code) => {
+      const b64u = { dec: (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0)), enc: (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") };
+      const post = (p, b) => fetch("/owner" + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+      const make = async () => { const o = await (await post("/enroll/options", { code })).json();
+        const c = await navigator.credentials.create({ publicKey: { ...o, challenge: b64u.dec(o.challenge), user: { ...o.user, id: b64u.dec(o.user.id) }, excludeCredentials: [] } });
+        return { id: c.id, rawId: b64u.enc(c.rawId), type: c.type, clientExtensionResults: {}, response: { clientDataJSON: b64u.enc(c.response.clientDataJSON), attestationObject: b64u.enc(c.response.attestationObject), transports: [] } }; };
+      const r1 = await make(), r2 = await make();
+      const [a, b] = await Promise.all([post("/enroll/verify", { code, label: "race-a", response: r1 }), post("/enroll/verify", { code, label: "race-b", response: r2 })]);
+      return [a.status, b.status];
+    }, raceCode));
+    check(results.filter((s) => s === 200).length === 1, "concurrent use of one enrollment code: exactly one succeeds", results);
+    // Its own authenticator: one resident passkey per user handle, so these two would overwrite each other.
+    await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: temp });
+  }
+  authenticatorId = await newAuthenticator();
+  const enrollCode = await mint("enroll");
+  check(!!enrollCode, "CLI mints a one-time enrollment code");
+  await page.goto(`${BASE}/owner/enroll`);
+  await page.fill("#code", enrollCode); await page.fill("#label", "virtual-1"); await page.click("#go");
+  await page.waitForFunction(() => /enrolled/i.test(document.getElementById("msg").textContent), null, { timeout: 10000 }).catch(() => {});
+  check(/Passkey enrolled/.test(await page.textContent("#msg")), "passkey enrolled with the one-time code");
+  const reuse = await page.evaluate(async (code) => (await fetch("/owner/enroll/options", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) })).status, enrollCode);
+  check(reuse === 403, "enrollment code is single-use", reuse);
+  const expired = await mint("enroll");
+  await db.query(`update owner_enrollment_codes set expires_at = now() - interval '1 second' where code_hash = $1`, [createHash("sha256").update(expired).digest("hex")]);
+  const expiredStatus = await page.evaluate(async (code) => (await fetch("/owner/enroll/options", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) })).status, expired);
+  check(expiredStatus === 403, "expired enrollment code refused", expiredStatus);
+
+
+  // ---------- consent cannot be forged or replayed ----------
+  {
+    const { challenge } = pkce();
+    await page.goto(`${BASE}/authorize?` + form({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", scope: "relay.read relay.write", state: "forge" }));
+    const req = keep(new URL(page.url()).searchParams.get("request"));
+    const fake = { id: "AAAA", rawId: "AAAA", type: "public-key", response: { clientDataJSON: Buffer.from(JSON.stringify({ challenge: "made-up", type: "webauthn.get", origin: BASE })).toString("base64url"), authenticatorData: "AAAA", signature: "AAAA" }, clientExtensionResults: {} };
+    const forged = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "participate", response: fake }) });
+    check(forged.status >= 400 && forged.status < 500, "unauthenticated consent submission refused", forged.status);
+    const noResp = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "participate" }) });
+    check(noResp.status === 400, "consent without any passkey response refused", noResp.status);
+    // The realistic attack: get a genuine challenge from the (unauthenticated) options endpoint, then forge the assertion.
+    for (const [label, useRealId] of [["unknown key", false], ["the owner's real credential ID, bad signature", true]]) {
+      const o = await (await fetch(`${BASE}/owner/consent/options`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "participate" }) })).json();
+      const id = useRealId ? o.allowCredentials[0].id : "AAAA";
+      const forgedReal = { id, rawId: id, type: "public-key", clientExtensionResults: {}, response: {
+        clientDataJSON: Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: o.challenge, origin: BASE, crossOrigin: false })).toString("base64url"),
+        authenticatorData: Buffer.alloc(37, 1).toString("base64url"), signature: Buffer.alloc(64, 2).toString("base64url") } };
+      const r = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: req, level: "participate", response: forgedReal }) });
+      check(r.status === 403, `consent with a genuine challenge but a forged assertion (${label}) refused`, r.status);
+    }
+    const codes = await db.query(`select count(*)::int n from oauth_codes`);
+    check(codes.rows[0].n === 0, "no authorization code exists after forged attempts", codes.rows[0]);
+
+    // A real approval, captured, then replayed.
+    let approveBody;
+    page.on("request", (r) => { if (r.url().endsWith("/owner/consent/approve")) approveBody = r.postData(); });
+    await captureCallback(async () => { await page.waitForSelector("#ok"); await page.check("input[value=observe]"); await page.click("#ok"); });
+    const replay = await fetch(`${BASE}/owner/consent/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: approveBody });
+    check(replay.status >= 400, "replayed consent approval refused", replay.status);
+    // A challenge issued for observe can't approve participate.
+    const { challenge: c2 } = pkce();
+    await page.goto(`${BASE}/authorize?` + form({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: c2, code_challenge_method: "S256", scope: "relay.read relay.write", state: "swap" }));
+    const req2 = new URL(page.url()).searchParams.get("request"); keep(req2);
+    let swapped;
+    await page.route(`${BASE}/owner/consent/approve`, async (route) => { const b = JSON.parse(route.request().postData()); b.level = "participate"; swapped = await route.fetch({ postData: JSON.stringify(b) }); route.fulfill({ response: swapped }); });
+    await page.waitForSelector("#ok"); await page.check("input[value=observe]"); await page.click("#ok");
+    await page.waitForTimeout(800);
+    await page.unroute(`${BASE}/owner/consent/approve`);
+    check(swapped && swapped.status() >= 400, "a passkey approval for observe can't be reused to grant participate", swapped?.status());
+  }
+
+  // ---------- authorization-time validation ----------
+  const badScope = await authorize(client, { scope: "relay.read relay.admin" });
+  check(badScope.error === "invalid_scope", "unknown scope refused at authorization", badScope.error);
+  const badRes = await authorize(client, { resource: "https://evil.example/mcp" });
+  check(badRes.error === "invalid_target", "foreign resource refused at authorization", badRes.error);
+
+  // ---------- code exchange ----------
+  const a1 = await authorize(client);
+  check(!!a1.code && a1.state === "st-" + run, "approve with passkey returns a code and the state");
+  const wrongVerifier = await token({ grant_type: "authorization_code", code: a1.code, code_verifier: pkce().verifier, client_id: client.client_id, redirect_uri: CB });
+  check(wrongVerifier.status === 400, "wrong PKCE verifier refused", wrongVerifier.status);
+  const wrongAud = await token({ grant_type: "authorization_code", code: a1.code, code_verifier: a1.verifier, client_id: client.client_id, redirect_uri: CB, resource: "https://evil.example/mcp" });
+  check(wrongAud.status === 400 && wrongAud.error === "invalid_target", "token for a foreign resource refused", wrongAud.error);
+  const t1 = await token({ grant_type: "authorization_code", code: a1.code, code_verifier: a1.verifier, client_id: client.client_id, redirect_uri: CB, resource: RESOURCE });
+  check(t1.status === 200 && t1.access_token?.startsWith("rat_") && t1.scope === "relay.read relay.write" && t1.expires_in === 900, "code exchange issues 15-minute tokens with the consented scopes", { status: t1.status, scope: t1.scope });
+  const grant1 = (await db.query(`select grant_id from oauth_grants order by created_at desc limit 1`)).rows[0].grant_id;
+
+  // Code replay revokes what it produced.
+  {
+    const a = await authorize(client);
+    const t = await token({ grant_type: "authorization_code", code: a.code, code_verifier: a.verifier, client_id: client.client_id, redirect_uri: CB });
+    const again = await token({ grant_type: "authorization_code", code: a.code, code_verifier: a.verifier, client_id: client.client_id, redirect_uri: CB });
+    check(t.status === 200 && again.status === 400, "authorization code is single-use");
+    check((await tool(t.access_token, "whoami", {})).http === 401, "replaying a code revokes the grant it produced");
+  }
+  // Concurrent exchange of one code: exactly one winner.
+  {
+    const a = await authorize(client);
+    const rs = await Promise.all(Array.from({ length: 5 }, () => token({ grant_type: "authorization_code", code: a.code, code_verifier: a.verifier, client_id: client.client_id, redirect_uri: CB })));
+    check(rs.filter((r) => r.status === 200).length === 1, "5 concurrent exchanges of one code: exactly one wins", rs.map((r) => r.status));
+  }
+
+  // ---------- the real authentication path: identity and R6 ----------
+  const AT = t1.access_token;
+  const who = await tool(AT, "whoami", {});
+  check(who.ok && who.data.agent_id === GPT && who.data.scope === "restricted", "OAuth token authenticates as the configured restricted agent", who.data);
+  const bw = await tool(bearerA, "whoami", {});
+  check(bw.ok && bw.data.agent_id === A, "bearer agents unchanged with OAuth enabled");
+  const badBearer = await mcpRaw("not-a-token", "tools/list", {});
+  check(badBearer.status === 401 && /invalid_token/.test(badBearer.www ?? ""), "bad bearer: 401 with invalid_token challenge");
+
+  const mA = await tool(bearerA, "send_message", { project_id: P, to_agent_id: GPT, body: { t: "to gpt" }, idempotency_key: "a-" + run });
+  const mQ = await tool(bearerA, "send_message", { project_id: Q, broadcast: true, body: { t: "q" }, idempotency_key: "q-" + run });
+  const k = () => "k-" + randomBytes(6).toString("hex");
+
+  // The simulated-OAuth cases from r6Test, now through real tokens.
+  check((await tool(AT, "send_message", { project_id: P, to_agent_id: A, body: { t: "hi" }, idempotency_key: k() })).ok, "real path: read+write token = table level (participate) can send");
+  check((await tool(AT, "send_message", { project_id: Q, to_agent_id: A, body: { t: "x" }, idempotency_key: k() })).error === "not_found", "real path: write scope doesn't widen past the table (forbidden project -> not_found)");
+  check((await tool(AT, "send_message", { project_id: PO, to_agent_id: A, body: { t: "x" }, idempotency_key: k() })).error === "tool_not_permitted", "real path: observe table level caps a write token");
+  check((await tool(AT, "get_message", { message_id: mQ.data.message_id })).error === "not_found", "real path: forbidden message by ID -> not_found");
+  check((await tool(AT, "send_message", { project_id: P, broadcast: true, body: { t: "x" }, idempotency_key: k() })).error === "tool_not_permitted", "real path: broadcast refused");
+  check((await tool(AT, "get_project_state", { project_id: P })).error === "tool_not_permitted", "real path: get_project_state refused");
+  check((await tool(AT, "update_project_state", { project_id: P, expected_version: 1, patch: { phase: "x" } })).error === "tool_not_permitted", "real path: update_project_state refused");
+  check((await tool(AT, "publish_handoff", { project_id: P, objective: "x", idempotency_key: k() })).error === "tool_not_permitted", "real path: publish_handoff refused");
+  check((await tool(AT, "resolve_thread", { thread_id: mA.data.thread_id })).error === "tool_not_permitted", "real path: resolve_thread refused");
+  check((await tool(AT, "get_project_context", { project_id: Z })).error === "not_found", "real path: nonexistent project -> not_found");
+
+  // Read-only grant.
+  const tr = await (async () => { const a = await authorize(client, { level: "observe" }); return token({ grant_type: "authorization_code", code: a.code, code_verifier: a.verifier, client_id: client.client_id, redirect_uri: CB }); })();
+  check(tr.scope === "relay.read", "observe consent issues relay.read only", tr.scope);
+  const RO = tr.access_token;
+  const roSend = await tool(RO, "send_message", { project_id: P, to_agent_id: A, body: { t: "x" }, idempotency_key: k() });
+  check(roSend.http === 403 && /insufficient_scope/.test(roSend.www ?? ""), "real path: read-only token gets HTTP 403 insufficient_scope for send", { http: roSend.http });
+  check((await tool(RO, "ack_message", { message_id: mA.data.message_id, state: "acknowledged" })).http === 403, "real path: read-only refuses ack (403)");
+  check((await tool(RO, "get_inbox", {})).http === 403, "real path: read-only refuses get_inbox (403)");
+  const rec0 = (await db.query(`select state, updated_at::text from message_receipts where message_id = $1 and agent_id = $2`, [mA.data.message_id, GPT])).rows[0];
+  check((await tool(RO, "get_thread", { thread_id: mA.data.thread_id })).ok, "real path: read-only can read the allowed thread");
+  const rec1 = (await db.query(`select state, updated_at::text from message_receipts where message_id = $1 and agent_id = $2`, [mA.data.message_id, GPT])).rows[0];
+  check(JSON.stringify(rec0) === JSON.stringify(rec1), "real path: read-only read doesn't mark the receipt pulled");
+  await tool(RO, "get_project_context", { project_id: Z + "-ro" });
+  check((await db.query(`select 1 from projects where project_id = $1`, [Z + "-ro"])).rowCount === 0, "real path: read-only reads never create a project");
+  // A batched JSON-RPC body can't smuggle a write past the scope check.
+  const batch = await fetch(RESOURCE, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${RO}` },
+    body: JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } }, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "send_message", arguments: { project_id: P, to_agent_id: A, body: { t: "x" }, idempotency_key: k() } } }]) });
+  check(batch.status === 403, "batched request with a write is refused for a read-only token", batch.status);
+
+  // Identity changes at runtime are honored on the next request.
+  await db.query(`update agents set scope = 'all' where agent_id = $1`, [GPT]);
+  check((await tool(AT, "whoami", {})).http === 401, "OAuth token refused if its agent stops being restricted (fails closed)");
+  await db.query(`update agents set scope = 'restricted' where agent_id = $1`, [GPT]);
+  await db.query(`delete from agent_project_access where agent_id = $1 and project_id = $2`, [GPT, P]);
+  check((await tool(AT, "get_thread", { thread_id: mA.data.thread_id })).error === "not_found", "R6 access removal applies to an existing OAuth grant on the next call");
+  await db.query(`insert into agent_project_access (agent_id, project_id, access, granted_by) values ($1, $2, 'participate', 't')`, [GPT, P]);
+
+  // ---------- attribution, fingerprints, idle bookkeeping ----------
+  const before = (await db.query(`select last_used_at::text, refresh_count from oauth_grants where grant_id = $1`, [grant1])).rows[0];
+  const withHeader = await tool(AT, "send_message", { project_id: P, to_agent_id: A, body: { t: "fp" }, idempotency_key: k() }, { "x-openai-session": "conv-secret-abc-" + run });
+  keep("conv-secret-abc-" + run);
+  check(withHeader.ok, "write with x-openai-session succeeds");
+  const fp = await db.query(`select fingerprint, calls from oauth_grant_sessions where grant_id = $1`, [grant1]);
+  check(fp.rowCount === 1 && !fp.rows[0].fingerprint.includes("conv-secret"), "conversation recorded only as a keyed fingerprint", fp.rows[0]);
+  const ev = await db.query(`select actor_agent_id from events where kind = 'message.sent' and payload->>'message_id' = $1`, [withHeader.data.message_id]);
+  check(ev.rows[0]?.actor_agent_id === GPT, "GPT write audited as message.sent by the GPT agent");
+  const after = (await db.query(`select last_used_at::text from oauth_grants where grant_id = $1`, [grant1])).rows[0];
+  check(after.last_used_at && after.last_used_at !== before.last_used_at, "successful tool call updates last_used_at");
+  const failed = await tool(AT, "send_message", { project_id: Q, to_agent_id: A, body: { t: "x" }, idempotency_key: k() });
+  const afterFail = (await db.query(`select last_used_at::text from oauth_grants where grant_id = $1`, [grant1])).rows[0];
+  check(failed.error === "not_found" && afterFail.last_used_at === after.last_used_at, "a failed tool call does not count as use");
+
+  // ---------- refresh ----------
+  const r1 = await token({ grant_type: "refresh_token", refresh_token: t1.refresh_token, client_id: client.client_id, resource: RESOURCE });
+  check(r1.status === 200 && r1.refresh_token !== t1.refresh_token, "refresh rotates the refresh token");
+  const afterRefresh = (await db.query(`select last_used_at::text, refresh_count from oauth_grants where grant_id = $1`, [grant1])).rows[0];
+  check(afterRefresh.last_used_at === afterFail.last_used_at && afterRefresh.refresh_count === before.refresh_count + 1, "refresh counts on the grant but doesn't reset idle expiry");
+  const narrowed = await token({ grant_type: "refresh_token", refresh_token: r1.refresh_token, client_id: client.client_id, scope: "relay.read" });
+  check(narrowed.status === 200 && narrowed.scope === "relay.read", "refresh can narrow scopes", narrowed.scope);
+  const widen = await token({ grant_type: "refresh_token", refresh_token: narrowed.refresh_token, client_id: client.client_id, scope: "relay.read relay.write" });
+  check(widen.status === 400, "refresh can't widen scopes", widen.status);
+  check((await tool(narrowed.access_token, "send_message", { project_id: P, to_agent_id: A, body: { t: "x" }, idempotency_key: k() })).http === 403, "narrowed token can't write");
+
+  // Reuse of a rotated token (strict policy): the family dies.
+  {
+    const t = await login(client);
+    const n = await token({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: client.client_id });
+    const reuse = await token({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: client.client_id });
+    check(n.status === 200 && reuse.status === 400, "reusing a rotated refresh token is refused");
+    check((await tool(n.access_token, "whoami", {})).http === 401, "strict policy: reuse revokes the whole grant, including the newest tokens");
+    const aud = await db.query(`select 1 from audit_log where kind = 'oauth.refresh_reuse_detected'`);
+    check(aud.rowCount >= 1, "refresh reuse is audited");
+    // Reuse detected long after rotation: rotated hashes are kept for the grant's lifetime.
+    const t2 = await login(client);
+    const n2 = await token({ grant_type: "refresh_token", refresh_token: t2.refresh_token, client_id: client.client_id });
+    await db.query(`update oauth_refresh_tokens set rotated_at = now() - interval '29 days' where status = 'rotated'`);
+    await db.query(`select 1`); // purge runs hourly; call it directly below
+    const { purgeExpired } = await import(path.join(ROOT, "dist/oauth/provider.js"));
+    await purgeExpired();
+    const late = await token({ grant_type: "refresh_token", refresh_token: t2.refresh_token, client_id: client.client_id });
+    check(late.status === 400 && (await tool(n2.access_token, "whoami", {})).http === 401, "reuse is still detected after cleanup runs (rotated hashes kept while the grant lives)");
+  }
+
+  // Concurrent refreshes of one token: record what strict does.
+  let concurrentOutcome;
+  {
+    const t = await login(client);
+    const rs = await Promise.all(Array.from({ length: 5 }, () => token({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: client.client_id })));
+    const winners = rs.filter((r) => r.status === 200);
+    const winnerAlive = winners.length ? (await tool(winners[0].access_token, "whoami", {})).http === 200 : false;
+    concurrentOutcome = { winners: winners.length, statuses: rs.map((r) => r.status), winner_token_usable_after: winnerAlive };
+    check(winners.length === 1, "5 concurrent refreshes with one token: exactly one rotation succeeds", concurrentOutcome);
+    check(!winnerAlive, "strict policy: concurrent duplicates count as reuse and end the grant (recorded for the policy decision)", concurrentOutcome);
+  }
+
+  // Refresh racing revocation: never leaves a usable token.
+  {
+    let leaks = 0;
+    for (let i = 0; i < 10; i++) {
+      const t = await login(client);
+      const [ref] = await Promise.all([
+        token({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: client.client_id }),
+        fetch(`${BASE}/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ token: t.refresh_token, client_id: client.client_id }) }),
+      ]);
+      const candidates = [t.access_token, ref.access_token].filter(Boolean);
+      for (const c of candidates) if ((await tool(c, "whoami", {})).http === 200) leaks++;
+      if (ref.refresh_token && (await token({ grant_type: "refresh_token", refresh_token: ref.refresh_token, client_id: client.client_id })).status === 200) leaks++;
+    }
+    check(leaks === 0, "10 refresh-vs-revoke races: no usable token survives", { leaks });
+  }
+
+  // ---------- idle expiry ----------
+  {
+    const t = await login(client);
+    const g = (await db.query(`select grant_id from oauth_grants order by created_at desc limit 1`)).rows[0].grant_id;
+    await db.query(`update oauth_grants set created_at = now() - interval '31 days', last_used_at = now() - interval '31 days' where grant_id = $1`, [g]);
+    check((await tool(t.access_token, "whoami", {})).http === 401, "grant idle for 31 days: access token refused");
+    check((await token({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: client.client_id })).status === 400, "grant idle for 31 days: refresh refused");
+    const r = (await db.query(`select revoked_reason from oauth_grants where grant_id = $1`, [g])).rows[0];
+    check(r.revoked_reason === "idle_expired", "idle grant is revoked and marked idle_expired", r);
+  }
+
+  // ---------- owner page: session, revoke, revoke all ----------
+  const ownerNoSession = await fetch(`${BASE}/owner/api/grants`, { headers: { "x-relay-owner": "1" } });
+  check(ownerNoSession.status === 401, "owner API without a passkey session: 401", ownerNoSession.status);
+  await page.goto(`${BASE}/owner/`);
+  await page.click("#in");
+  await page.waitForSelector("text=Connections", { timeout: 10000 }).catch(() => {});
+  check(await page.isVisible("text=Connections"), "owner signs in to the owner page with a passkey");
+  const noHeader = await page.evaluate(async () => (await fetch("/owner/api/grants/revoke-all", { method: "POST" })).status);
+  check(noHeader === 403, "owner write without the same-origin header refused (CSRF guard)", noHeader);
+  const live = await login(client);
+  const liveGrant = (await db.query(`select grant_id from oauth_grants order by created_at desc limit 1`)).rows[0].grant_id;
+  check((await tool(live.access_token, "whoami", {})).http === 200, "fresh authorization after earlier revocations works (passkey required each time)");
+  await page.goto(`${BASE}/owner/`);
+  const rv = await page.evaluate(async (id) => (await fetch(`/owner/api/grants/${id}/revoke`, { method: "POST", headers: { "x-relay-owner": "1" } })).json(), liveGrant);
+  const afterRevoke = await tool(live.access_token, "whoami", {});
+  check(rv.revoked === true && afterRevoke.http === 401 && /invalid_token/.test(afterRevoke.www ?? ""), "owner-page revoke takes effect on the next request (401 invalid_token)");
+  check((await token({ grant_type: "refresh_token", refresh_token: live.refresh_token, client_id: client.client_id })).status === 400, "revoked grant can't refresh");
+  const l2 = await login(client), l3 = await login(client);
+  await page.goto(`${BASE}/owner/`);
+  const all = await page.evaluate(async () => (await fetch(`/owner/api/grants/revoke-all`, { method: "POST", headers: { "x-relay-owner": "1" } })).json());
+  check(all.revoked >= 2 && (await tool(l2.access_token, "whoami", {})).http === 401 && (await tool(l3.access_token, "whoami", {})).http === 401, "revoke all ends every live grant", all);
+
+  // ---------- recovery: a new passkey, every old one revoked ----------
+  {
+    const rc = await mint("recover");
+    await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
+    const fresh = await newAuthenticator();
+    await page.goto(`${BASE}/owner/enroll`);
+    await page.fill("#code", rc); await page.fill("#label", "recovered"); await page.click("#go");
+    await page.waitForFunction(() => /enrolled/i.test(document.getElementById("msg").textContent), null, { timeout: 10000 }).catch(() => {});
+    check(/previous passkeys were revoked/.test(await page.textContent("#msg")), "recovery enrolls a new passkey and revokes the old ones");
+    const left = await db.query(`select count(*)::int n from owner_passkeys where revoked_at is null`);
+    check(left.rows[0].n === 1, "exactly one active passkey after recovery", left.rows[0]);
+    const sess = await db.query(`select count(*)::int n from owner_sessions where revoked_at is null and expires_at > now()`);
+    check(sess.rows[0].n === 0, "recovery ends every owner session", sess.rows[0]);
+    authenticatorId = fresh;
+    check((await login(client)).status === 200, "consent works with the recovered passkey");
+  }
+
+  // ---------- bounded registration ----------
+  {
+    const n = (await db.query(`select count(*)::int n from oauth_clients`)).rows[0].n;
+    for (let i = n; i < 50; i++) await db.query(`insert into oauth_clients (client_id, client_name, redirect_uris, metadata) values ($1, 'filler', '[]', '{}')`, [`filler-${i}-${run}`]);
+    const over = await register({ client_name: "one-too-many", redirect_uris: [CB], token_endpoint_auth_method: "none" });
+    check(over.status === 400 && /limit/.test(over.error_description ?? ""), "client registration past the cap of 50 gets a clean 400", { status: over.status, d: over.error_description });
+  }
+
+  // ---------- audit ----------
+  const kinds = new Set((await db.query(`select distinct kind from audit_log`)).rows.map((r) => r.kind));
+  for (const kind of ["oauth.client_registered", "oauth.consent_approved", "oauth.grant_created", "oauth.grant_revoked", "oauth.refresh_reuse_detected", "owner.passkey_enrolled", "owner.passkey_recovered", "owner.login", "owner.code_minted"]) {
+    check(kinds.has(kind), `audit: ${kind} recorded`);
+  }
+
+  // ---------- flag off ----------
+  const survivor = await login(client);
+  check((await tool(survivor.access_token, "whoami", {})).http === 200, "a live grant works just before the flag is turned off");
+  srv.child.kill();
+  await srv.done;
+  const off = startServer({ OAUTH_ENABLED: "" });
+  check(await off.ready, "server starts with OAuth disabled");
+  const offMeta = await fetch(`${BASE}/.well-known/oauth-authorization-server`);
+  const offOwner = await fetch(`${BASE}/owner/`);
+  check(offMeta.status === 404 && offOwner.status === 404, "flag off: OAuth and owner routes don't exist", [offMeta.status, offOwner.status]);
+  const offAuthorize = await fetch(`${BASE}/authorize?client_id=${client.client_id}`, { redirect: "manual" });
+  const offToken = await fetch(`${BASE}/token`, { method: "POST" });
+  check(offAuthorize.status === 404 && offToken.status === 404, "flag off: no new authorization or token issuance possible", [offAuthorize.status, offToken.status]);
+  check((await tool(survivor.access_token, "whoami", {})).http === 401, "flag off: an unexpired, unrevoked OAuth access token is rejected");
+  check((await tool(bearerA, "whoami", {})).ok, "flag off: bearer agents unaffected");
+  off.child.kill(); await off.done;
+
+  // ---------- secrets never logged ----------
+  const leaked = [...secrets].filter((s) => serverLog.includes(s));
+  check(leaked.length === 0, `log scan: none of ${secrets.size} secret values appear in server output`, { leaked: leaked.length });
+
+  console.log("concurrent-refresh outcome (for the reuse-policy decision):", JSON.stringify(concurrentOutcome));
+  await browser.close();
+  callbackServer.close();
+  await db.end();
+  console.log(failures === 0 ? "ALL PASS" : `${failures} FAILED`);
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+main().catch(async (err) => { console.error(String(err).replace(/http[^ "]*authorize[^ "]*/g, "<authorize-url>").slice(0, 1200)); console.log("SERVER LOG TAIL:\n" + serverLog.slice(-1500)); console.log("FAIL crashed"); try { await browser?.close(); } catch {} process.exit(1); });

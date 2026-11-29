@@ -22,6 +22,8 @@ export interface AuthenticatedAgent {
   scope?: "all" | "restricted";
   /** Set only for OAuth-authenticated callers; can only narrow access (see authz.ts). */
   oauthScopes?: string[];
+  /** Set only for OAuth-authenticated callers. */
+  grantId?: string;
 }
 
 export class AuthError extends Error {}

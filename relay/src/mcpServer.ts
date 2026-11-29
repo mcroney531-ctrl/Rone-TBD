@@ -43,8 +43,23 @@ function errorResult(err: unknown) {
  * Called once per stateless HTTP request (see index.ts) — cheap, and
  * keeps "who is calling" out of every tool's argument list.
  */
-export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
+export interface ToolHooks {
+  /** Called after a tool call that returned without error (OAuth idle-expiry bookkeeping). */
+  onToolSuccess?: (tool: string) => Promise<void>;
+}
+
+export function buildMcpServer(caller: AuthenticatedAgent, hooks: ToolHooks = {}): McpServer {
   const server = new McpServer({ name: "agent-relay", version: "1.0.0" });
+  if (hooks.onToolSuccess) {
+    const onSuccess = hooks.onToolSuccess;
+    const register = server.registerTool.bind(server) as (...a: any[]) => any;
+    (server as any).registerTool = (name: string, config: unknown, handler: (...a: any[]) => Promise<any>) =>
+      register(name, config, async (...a: any[]) => {
+        const result = await handler(...a);
+        if (!result?.isError) await onSuccess(name).catch(() => {});
+        return result;
+      });
+  }
 
   server.registerTool(
     "whoami",
