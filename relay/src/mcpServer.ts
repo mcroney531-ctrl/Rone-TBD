@@ -2,6 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AuthenticatedAgent } from "./auth.js";
 import { RelayDbError, RETRYABLE_SQLSTATES } from "./db.js";
+import { requireReadScope } from "./authz.js";
 import { sendMessage, sendMessageSchema } from "./tools/sendMessage.js";
 import { getInbox, getInboxSchema } from "./tools/getInbox.js";
 import { ackMessage, ackMessageSchema } from "./tools/ackMessage.js";
@@ -66,6 +67,17 @@ function toErrorBody(err: unknown): Record<string, unknown> {
  */
 export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
   const server = new McpServer({ name: "agent-relay", version: "1.0.0" });
+  {
+    // One scope gate for every tool except whoami: an OAuth caller without relay.read gets nothing.
+    const register = server.registerTool.bind(server) as (...a: any[]) => any;
+    (server as any).registerTool = (name: string, config: unknown, handler: (...a: any[]) => Promise<any>) =>
+      register(name, config, async (...a: any[]) => {
+        if (name !== "whoami") {
+          try { requireReadScope(caller); } catch (err) { return errorResult(err); }
+        }
+        return handler(...a);
+      });
+  }
 
   server.registerTool(
     "whoami",
@@ -75,7 +87,7 @@ export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
       inputSchema: z.object({}),
     },
     async () => {
-      return json({ agent_id: caller.agentId, display_name: caller.displayName, kind: caller.kind, scope: caller.scope ?? "all" });
+      return json({ agent_id: caller.agentId, display_name: caller.displayName, kind: caller.kind, scope: caller.scope });
     }
   );
 

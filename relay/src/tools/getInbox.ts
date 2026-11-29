@@ -1,8 +1,9 @@
 import { z } from "zod";
-import { withTransaction, seqNumber } from "../db.js";
+import { withTransaction } from "../db.js";
 import { recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
 import { isRestricted, requireProject, requireWriteScope } from "../authz.js";
+import { globalSeqFor } from "../authz.js";
 
 export const getInboxSchema = z.object({
   project_id: z.string().min(1).optional(),
@@ -85,7 +86,7 @@ export async function getInbox(caller: AuthenticatedAgent, input: GetInboxInput)
         to_agent_id: r.to_agent_id,
         broadcast: r.broadcast,
         body: r.body,
-        seq: seqNumber(r.seq),
+        seq: globalSeqFor(caller, r.seq),
         created_at: r.created_at,
         receipt_state: pendingIds.includes(r.message_id) ? "pulled" : r.state,
       })),

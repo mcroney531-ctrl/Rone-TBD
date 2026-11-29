@@ -30,8 +30,36 @@ export class ToolNotPermittedError extends Error {
 
 type Queryable = { query: (text: string, params?: unknown[]) => Promise<{ rowCount: number | null; rows: any[] }> };
 
+/**
+ * Global sequence numbers (messages.seq, events.seq) reveal activity in other projects
+ * through their gaps, so restricted callers never receive them (review finding B2).
+ */
+export function globalSeqFor(caller: AuthenticatedAgent, v: unknown): number | undefined {
+  if (isRestricted(caller)) return undefined;
+  const n = Number(v as string);
+  if (!Number.isSafeInteger(n) || String(v) !== String(n)) throw new Error("seq_out_of_safe_range");
+  return n;
+}
+
+/** Fails closed: anything other than an explicit "all" is restricted. */
 export function isRestricted(caller: AuthenticatedAgent): boolean {
-  return caller.scope === "restricted";
+  return caller.scope !== "all";
+}
+
+/**
+ * The single scope policy. Bearer callers (no oauthScopes) have both. For OAuth
+ * callers, relay.write only counts together with relay.read: write-only is nothing.
+ */
+export function canRead(caller: AuthenticatedAgent): boolean {
+  return caller.oauthScopes === undefined || caller.oauthScopes.includes(SCOPE_READ);
+}
+export function canWrite(caller: AuthenticatedAgent): boolean {
+  return caller.oauthScopes === undefined || (caller.oauthScopes.includes(SCOPE_READ) && caller.oauthScopes.includes(SCOPE_WRITE));
+}
+
+/** Gate in front of every tool except whoami (mcpServer.ts): no read scope, no tools. */
+export function requireReadScope(caller: AuthenticatedAgent): void {
+  if (!canRead(caller)) throw new ToolNotPermittedError();
 }
 
 /** For "object doesn't exist": restricted callers get the same answer as a denial. */
@@ -39,10 +67,10 @@ export function missing(caller: AuthenticatedAgent, legacyMessage: string): Erro
   return isRestricted(caller) ? new NotFoundError() : new Error(legacyMessage);
 }
 
-function narrowByScopes(level: Level | null, oauthScopes: string[] | undefined): Level | null {
-  if (level === null || oauthScopes === undefined) return level;
-  if (!oauthScopes.includes(SCOPE_READ)) return null;
-  if (!oauthScopes.includes(SCOPE_WRITE) && RANK[level] > RANK.observe) return "observe";
+function narrowByScopes(level: Level | null, caller: AuthenticatedAgent): Level | null {
+  if (level === null) return null;
+  if (!canRead(caller)) return null;
+  if (!canWrite(caller) && RANK[level] > RANK.observe) return "observe";
   return level;
 }
 
@@ -58,7 +86,7 @@ export async function levelFor(q: Queryable, caller: AuthenticatedAgent, project
     );
     level = r.rowCount ? (r.rows[0].access as Level) : null;
   }
-  return narrowByScopes(level, caller.oauthScopes);
+  return narrowByScopes(level, caller);
 }
 
 /**
@@ -74,19 +102,19 @@ export async function requireProject(q: Queryable, caller: AuthenticatedAgent, p
 
 /** For calls with no single project (inbox without project_id): the write scope is required to mutate receipts. */
 export function requireWriteScope(caller: AuthenticatedAgent): void {
-  if (caller.oauthScopes !== undefined && !caller.oauthScopes.includes(SCOPE_WRITE)) throw new ToolNotPermittedError();
+  if (!canWrite(caller)) throw new ToolNotPermittedError();
 }
 
 /** Whether this caller may create a project as a side effect (ensureProject). */
 export function mayCreateProjects(caller: AuthenticatedAgent): boolean {
-  return !isRestricted(caller) && (caller.oauthScopes === undefined || caller.oauthScopes.includes(SCOPE_WRITE));
+  return !isRestricted(caller) && canWrite(caller);
 }
 
 /** Tools no restricted level may use (state writes, handoffs, thread resolution). */
 export function requireUnrestricted(caller: AuthenticatedAgent): void {
   if (isRestricted(caller)) throw new ToolNotPermittedError();
-  // An unrestricted agent arriving through OAuth still needs the write scope.
-  if (caller.oauthScopes !== undefined && !caller.oauthScopes.includes(SCOPE_WRITE)) throw new ToolNotPermittedError();
+  // An unrestricted agent arriving through OAuth still needs read and write.
+  if (!canWrite(caller)) throw new ToolNotPermittedError();
 }
 
 /**

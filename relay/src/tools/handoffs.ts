@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { pool, withTransaction } from "../db.js";
+import { assertSameProjectSupersedes, filterRefs } from "../refs.js";
 import { checkIdempotency, hashPayload, resolveConflictingKey } from "../idempotency.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
@@ -52,6 +53,7 @@ export async function publishHandoff(
     }
 
     await ensureProject(client, input.project_id);
+    await assertSameProjectSupersedes(client, input.supersedes, input.project_id);
 
     const result = await client.query(
       `insert into handoffs
@@ -98,14 +100,14 @@ export async function publishHandoff(
 }
 
 export async function getHandoff(caller: AuthenticatedAgent, input: z.infer<typeof getHandoffSchema>) {
-  const result = await pool.query(`select * from handoffs where handoff_id = $1`, [
-    input.handoff_id,
-  ]);
-  if (result.rowCount === 0) {
+  // Metadata first: authorize before loading the handoff's content (review finding B3).
+  const head = await pool.query(`select project_id from handoffs where handoff_id = $1`, [input.handoff_id]);
+  if (head.rowCount === 0) {
     throw missing(caller, "handoff not found");
   }
-  await requireProject(pool, caller, result.rows[0].project_id, "observe");
-  return result.rows[0];
+  await requireProject(pool, caller, head.rows[0].project_id, "observe");
+  const result = await pool.query(`select * from handoffs where handoff_id = $1`, [input.handoff_id]);
+  return (await filterRefs(pool, caller, result.rows))[0];
 }
 
 export async function listHandoffs(caller: AuthenticatedAgent, input: z.infer<typeof listHandoffsSchema>) {
@@ -128,7 +130,7 @@ export async function listHandoffs(caller: AuthenticatedAgent, input: z.infer<ty
   );
 
   return {
-    handoffs: result.rows,
+    handoffs: await filterRefs(pool, caller, result.rows),
     next_cursor: result.rows.length === limit ? result.rows[result.rows.length - 1].created_at : null,
   };
 }

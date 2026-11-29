@@ -25,7 +25,7 @@ await c.query("insert into agent_credentials(agent_id,token_hash,label) values($
 console.log("export "+v+"="+t)}await c.end()})()')"
 export RELAY_URL=http://localhost:3999/mcp RELAY_RACE_TEST=1
 TOTAL_FAIL=0
-for t in acceptanceTest testNewTools concurrencyTest raceTest poolSaturationTest r6Test pgErrorTest migration006Test; do
+for t in acceptanceTest testNewTools concurrencyTest raceTest poolSaturationTest r6Test r6ReviewTest pgErrorTest migration006Test migration009Test; do
   if [ ! -f "dist/scripts/$t.js" ]; then echo "SUITE $t: not present at this commit"; continue; fi
   timeout 300 node "dist/scripts/$t.js" > "/tmp/$t.log" 2>&1; rc=$?
   oks=$(grep -c '^ok' "/tmp/$t.log"); fails=$(grep -c '^FAIL' "/tmp/$t.log")

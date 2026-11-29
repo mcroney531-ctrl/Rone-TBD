@@ -18,8 +18,8 @@ export interface AuthenticatedAgent {
   displayName: string;
   kind: string;
   credentialId: string;
-  /** R6: 'restricted' agents only reach projects in agent_project_access. Missing = 'all'. */
-  scope?: "all" | "restricted";
+  /** R6: 'restricted' agents only reach projects in agent_project_access. Required: callers built in code must say which. */
+  scope: "all" | "restricted";
   /** Set only for OAuth-authenticated callers; can only narrow access (see authz.ts). */
   oauthScopes?: string[];
 }

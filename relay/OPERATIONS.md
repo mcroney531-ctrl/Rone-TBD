@@ -81,11 +81,48 @@ R6 adds the project boundary for restricted agents (migration 007, `src/authz.ts
 
 1. **Owner approval** for the deploy itself, and **dual independent review** of R6 first: it is the primary authorization boundary. Deploying R6 changes nothing for existing identities: every current agent stays `scope = 'all'`, the column's default.
 2. **Rolling back past R6 removes the boundary.** Schema compatibility is not security: pre-R6 code runs fine on a 007 database, but it ignores `agents.scope` and `agent_project_access`, so every restricted agent becomes unrestricted the moment it serves traffic. Once any restricted credential exists (bearer token or OAuth grant), **disable those credentials before rolling back to code that doesn't enforce R6**: revoke the bearer credentials (`update agent_credentials set revoked_at = now() where agent_id in (select agent_id from agents where scope = 'restricted')`) and turn off OAuth (`OAUTH_ENABLED=false`, then revoke its grants). Re-enable them only after R6 enforcement is back.
-3. **007 is additive only:** one column with a default, one new table and an index. It doesn't rewrite `events` or take long locks on hot tables. Previously deployed code ignores both, so a rollback of the application leaves a working pair. Working, not secure: see item 2. Verified on 2026-11-29: the pre-R6 server at `08f13d7` served the full R6 test run against a database migrated through 007.
+3. **007 is additive only:** one column with a default, one new table and an index. It doesn't rewrite `events`, but it does hold `ACCESS EXCLUSIVE` on `agents` while the column is added and its check validated (item 18). Previously deployed code ignores both, so a rollback of the application leaves a working pair. Working, not secure: see item 2. Verified on 2026-11-29: the pre-R6 server at `08f13d7` served the full R6 test run against a database migrated through 007.
 4. **Tests, on Postgres 18 (staging) before production:** `r6Test.ts` (63 checks), the three contract tests, `raceTest.ts` and `poolSaturationTest.ts`. Done on 2026-11-29; see "Staging validation" below.
 5. **Access changes** go through `npm run set-project-access` with database access. There is no HTTP endpoint for it. Grants never create projects, and a change applies to the agent's next request, because access is checked on every call and never cached in a token or session.
 6. **Errors restricted agents see:** `not_found` for anything outside their projects, whether it exists or not; `tool_not_permitted` for tools their level doesn't allow; `recipient_not_permitted` when a message names a restricted recipient without participate access on that project, for any sender.
 7. **Historical delivery grants nothing.** A receipt created while an agent had access stays in the database after access is removed, but `get_inbox`, `get_message`, `get_thread` and `ack_message` stop showing or changing it. That's tested.
+
+### R6 review fixes (findings B1–B9) and migration 009
+
+8. **What "observe" guarantees.** An observe-level read changes no project data, receipts or collaboration state: messages, events, projects, project state, handoffs, resolutions, grants, and credentials other than `last_used_at`. Authentication bookkeeping (`agent_credentials.last_used_at`, and for OAuth the grant's refresh counters) is the documented exception. `r6ReviewTest.ts` snapshots all of it, then compares.
+9. **One scope policy (B1).** Bearer callers have read and write. An OAuth caller has read only with `relay.read`, and write only with both `relay.read` and `relay.write`: write-only counts as nothing. Without read, every tool except `whoami` returns `tool_not_permitted`. That check runs in front of every tool (`mcpServer.ts`) and again inside the tool functions.
+10. **Restricted callers never see global sequence numbers (B2).**
+    - `list_events` for a restricted caller pages by `project_seq`: per project, gap-free, assigned by the same commit-order trigger under the same lock. For that caller, `seq` and `since_seq` *mean* `project_seq`. The context watermark is also project-local.
+    - Message responses (`send_message`, `get_thread`, `get_message`, `get_inbox`) carry no `seq` for restricted callers.
+    - Unrestricted callers keep the global `seq` contract unchanged.
+11. **Message idempotency keys are per (agent, project) (B5).** Historical keys keep replaying in their own project after 009, and a key used in another project is free. Handoff keys stay per agent; restricted agents can't publish handoffs. `migration009Test.ts` checks this on pre-009 data.
+12. **Structured references stay in their project (B4).**
+    - `supersedes`, and `decision_ref` of type `handoff` or `message`, must point inside the same project, or the write fails.
+    - Restricted readers get `null` for any such reference they can't see. That covers rows written before the rule existed, and event payloads.
+    - `project_state` references name a field of the thread's own project, so they're always local.
+    - **Out of scope by design:** `external` references and all free text (bodies, context, notes). An unrestricted agent can always copy information into a project a restricted agent reads. That's a trust assumption about unrestricted authors, not something access checks can enforce.
+13. **Denials do equal work (B3).** Every by-ID read authorizes from one indexed metadata row before loading content. `r6ReviewTest.ts` compares a 151-message hidden thread with a missing ID. This removes the measured size-dependent signal; it isn't a constant-time guarantee.
+14. **Residual, accepted (owner decision, 2026-11-29):** the global commit-order lock means heavy event writing in one project slightly delays event writes in others. Write timing reveals no content, identifiers or counts. No per-project locking redesign.
+15. **Provisioning is atomic (B9).**
+    - `create-agent` requires `--scope all|restricted`. A restricted agent's scope, `--grant`s and first credential are written in one transaction, so no token exists before its restrictions do.
+    - `POST /admin/agents`, which is disabled unless `ADMIN_SECRET` is set, has the same rules.
+    - Any caller object without an explicit `scope: "all"` is treated as restricted.
+16. **Migration 009 locks.**
+    - It takes `ACCESS EXCLUSIVE` on `events` for the backfill and trigger replacement, then on `messages` to swap the unique constraint.
+    - Both are held until 009 commits, so every reader and writer of those tables waits. That's milliseconds on today's volume; measure it in the production-copy rehearsal.
+    - `lock_timeout` bounds only acquisition, not the backfill.
+17. **Rollback after 009.**
+    - 009 adds a column and changes the message key constraint. Production `196b2b3` runs on it: it checks keys before inserting, and the trigger fills `project_seq`.
+    - The R4/R5 branch uses `ON CONFLICT DO NOTHING` without a target, so it also runs on it. A named target would be an error once the old constraint is gone, and would break sends.
+    - After a rollback, a key that exists in two projects makes older code answer `idempotency_conflict`, never a replay of the wrong message, because the payload hash covers the project.
+    - Rolling back past R6 still removes the boundary (item 2).
+18. **Rollback order when restricted credentials exist (B8):**
+    1. Freeze issuance: no new credentials or OAuth grants.
+    2. Revoke restricted bearer credentials, and OAuth grants plus `OAUTH_ENABLED=false`. Verify that none still authenticate.
+    3. Drain in-flight requests.
+    4. Only then let code without R6 enforcement serve traffic.
+
+    007 itself holds `ACCESS EXCLUSIVE` on `agents` while it adds the column and validates its check. Every authenticated request reads `agents`, so requests queue for that time; measure it in the rehearsal.
 
 ## Staging validation (Postgres 18)
 

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { withTransaction, seqNumber } from "../db.js";
 import { ensureProject } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
-import { mayCreateProjects, missing, requireProject } from "../authz.js";
+import { isRestricted, mayCreateProjects, missing, requireProject } from "../authz.js";
 
 export const getProjectContextSchema = z.object({
   project_id: z.string().min(1),
@@ -69,7 +69,7 @@ export async function getProjectContext(
     );
 
     const highWatermarkResult = await client.query(
-      `select coalesce(max(seq), 0) as high_watermark from events where project_id = $1`,
+      `select coalesce(max(${isRestricted(caller) ? "project_seq" : "seq"}), 0) as high_watermark from events where project_id = $1`,
       [input.project_id]
     );
 

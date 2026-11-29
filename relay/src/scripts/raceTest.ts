@@ -40,7 +40,7 @@ setTimeout(() => {
 const run = Math.random().toString(36).slice(2, 8);
 const A = `race-a-${run}`;
 const B = `race-b-${run}`;
-const caller = (agentId: string): AuthenticatedAgent => ({ agentId, displayName: agentId, kind: "other", credentialId: "race-test" });
+const caller = (agentId: string): AuthenticatedAgent => ({ agentId, displayName: agentId, kind: "other", credentialId: "race-test", scope: "all" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let failures = 0;

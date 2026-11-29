@@ -23,7 +23,7 @@ const DEADLINE_MS = 15_000;
 const run = Math.random().toString(36).slice(2, 8);
 const A = `pool-a-${run}`;
 const B = `pool-b-${run}`;
-const caller = (agentId: string): AuthenticatedAgent => ({ agentId, displayName: agentId, kind: "other", credentialId: "pool-test" });
+const caller = (agentId: string): AuthenticatedAgent => ({ agentId, displayName: agentId, kind: "other", credentialId: "pool-test", scope: "all" });
 let failures = 0;
 function check(cond: boolean, label: string, detail?: unknown) {
   console.log(`${cond ? "ok  " : "FAIL"} ${label}${detail !== undefined ? "  " + JSON.stringify(detail) : ""}`);
