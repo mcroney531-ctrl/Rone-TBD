@@ -58,6 +58,7 @@ async function main() {
     await client.query("COMMIT");
 
     for (const file of files) {
+      let committing = false;
       await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
       try {
         await lockThenDdl();
@@ -71,12 +72,21 @@ async function main() {
         console.log(`applying: ${file}`);
         await client.query(sql);
         await client.query(`insert into schema_migrations (filename) values ($1)`, [file]);
+        committing = true;
         await client.query("COMMIT");
+        committing = false;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // A lost connection while COMMIT was in flight: Postgres may have committed. The
+        // migration and its ledger row commit together, so the ledger says which.
+        if (committing) {
+          throw new Error(`migration ${file}: connection lost while COMMIT was in flight; outcome unknown. ` +
+            `Check schema_migrations for ${file} from a new connection: if the row is there it committed, and a rerun skips it. (${msg})`);
+        }
         // Report the migration's own error even if the rollback itself fails (lost connection).
         let rolledBack = "was rolled back";
         try { await client.query("ROLLBACK"); } catch { rolledBack = "left uncommitted (connection lost; Postgres discards it)"; }
-        throw new Error(`migration ${file} failed and ${rolledBack}: ${err instanceof Error ? err.message : String(err)}`);
+        throw new Error(`migration ${file} failed and ${rolledBack}: ${msg}`);
       }
     }
   } finally {

@@ -12,14 +12,14 @@ Rules for anyone writing to `events`, including manual SQL:
 - **Don't change the sequence's `CACHE`** (it must stay 1), increment, or cycling, and don't move it backwards. Migration 006 refuses to apply if any of these are wrong. Nothing re-checks them afterwards.
 - **Don't run sequence maintenance (`setval`, `ALTER SEQUENCE`) while 006 is being applied.** 006 locks `events` before checking, which excludes every event writer, but a table lock doesn't block operations on the sequence itself.
 
-Application backstops (`src/db.ts`): pool acquisition timeout 10 s, `lock_timeout` 10 s, `idle_in_transaction_session_timeout` 60 s (overridable with `RELAY_POOL_ACQUIRE_TIMEOUT_MS`, `RELAY_LOCK_TIMEOUT_MS`, `RELAY_IDLE_IN_TX_TIMEOUT_MS`; final values are set in the production-copy rehearsal). They turn hangs into errors. They aren't the correctness mechanism.
+Application backstops (`src/db.ts`): pool acquisition timeout 10 s, `lock_timeout` 10 s, `idle_in_transaction_session_timeout` 60 s (overridable with `RELAY_POOL_ACQUIRE_TIMEOUT_MS`, `RELAY_LOCK_TIMEOUT_MS`, `RELAY_IDLE_IN_TX_TIMEOUT_MS`; final values are set in the production-copy rehearsal). They turn hangs into errors. They aren't the correctness mechanism. A writer waiting on another writer's uncommitted duplicate idempotency key uses the same request `lock_timeout`; that is intended, since it is an ordinary request lock.
 
 **What callers see when a transaction fails on contention or the connection** (tool error bodies):
 
 | `error` | `committed` | Meaning | What a caller should do |
 |---|---|---|---|
-| `retryable_not_committed` | `false` | Lock timeout, deadlock, serialization failure, pool timeout, or connection lost *before* COMMIT. Nothing was written. | Retry. |
-| `outcome_unknown` | `"unknown"` | The connection failed while COMMIT was in flight. The write may or may not exist. | Retry **with the same idempotency key**, which replays the original if it committed. Never treat this as a failure. |
+| `retryable_not_committed` | `false` | Nothing was written. Lock timeout (`55P03`), deadlock, serialization failure, pool timeout, or the session or connection lost *before* COMMIT: server shutdown or termination (`57P0x`), idle-in-transaction or idle-session timeout (`25P03`, `57P05`), protocol or connection failure (`08xxx`), socket error (`ECONNRESET`, `EPIPE`, `ETIMEDOUT`, …). Also a connection already known dead when the work finished (COMMIT is never sent), and a COMMIT that Postgres answered with ROLLBACK (`commit_rolled_back`). `reason` names the cause. | Retry. |
+| `outcome_unknown` | `"unknown"` | The connection failed while COMMIT was in flight. The write may or may not exist. | `send_message` and `publish_handoff`: retry **with the same idempotency key**, which replays the original if it committed. Tools without a key (`ack_message`, `resolve_thread`, `update_project_state`): re-read the current state first. Repeating an ack or a resolution leaves the same final state but adds another event; `update_project_state` fails its version check if the first attempt committed. Never treat this as a failure. |
 
 The relay never retries a transaction itself. Other errors (`idempotency_conflict`, `not_found`, …) pass through unchanged.
 
@@ -33,6 +33,8 @@ The migrator has its own lock budgets, separate from request budgets:
 - no idle-in-transaction limit
 
 `lock_timeout` bounds lock *acquisition* only; once a lock is held, the statement runs to completion.
+
+If the connection is lost while a migration's COMMIT is in flight, the migrator exits with "outcome unknown" rather than claiming a rollback. The migration and its ledger row commit together, so check `schema_migrations` for that file from a new connection: if the row is there it committed, and a rerun skips it.
 
 **A recorded migration isn't a tested migration.** If a migration file changes after a database has applied it, that database keeps the old version, and re-running the migrator skips the file. Staging applied the reviewed 006 (`08f13d7`) before its preconditions were corrected. The corrected 006 is validated separately, on fresh databases and on a production-shaped upgrade (see the R4/R5 checklist).
 
@@ -72,5 +74,7 @@ The `get_message` pool-deadlock fix ships separately on `claude/relay-hotfix-get
      ```
      A partial reversal, such as the trigger dropped but no default, leaves the table unwritable or unordered.
    - **Cursors across cutover.** 006 guarantees completeness only for events written after it is applied. Events written before it, under plain `nextval()`, may already have been skipped by a tailer that advanced past an uncommitted lower `seq`. 006 can't recover those. If a consumer needs completeness across cutover, re-read its projects from `since_seq = 0` once after deploy, or compare its cursor against `select seq from events where seq <= <cursor>` for gaps.
-8. **Quiet window.** 006 takes `ACCESS EXCLUSIVE` on `events` *first* and holds it until it commits. Every reader and writer of `events` waits during that time, which is milliseconds on a small table. Acquiring the lock is bounded by `MIGRATE_DDL_LOCK_TIMEOUT_MS`. If it times out, re-run it; nothing is left half-applied. Measure the hold time in the rehearsal.
-9. **After deploy:** `whoami` and a send/read round trip from one identity, plus a check of the Railway logs for lock-timeout errors.
+8. **Rollback limitation after R6's 009.** 009 makes message idempotency keys unique per (agent, project). This branch's replay lookup is agent-wide. So if the application is rolled back to this branch on a 009 database, and an agent has reused one key in two projects, that agent's send with the key gets `idempotency_conflict` instead of a replay. Nothing is corrupted. Keys are per request, so reuse across projects is not expected in practice.
+9. **Historical cursor data.** 006 guarantees order from cutover on. It does not repair existing data. In the production-copy rehearsal, before cutover, check `select seq, count(*) from events group by seq having count(*) > 1` and `select count(*) from events where seq is null`. Both must return nothing. If not, decide on a repair before deploying.
+10. **Quiet window.** 006 takes `ACCESS EXCLUSIVE` on `events` *first* and holds it until it commits. Every reader and writer of `events` waits during that time, which is milliseconds on a small table. Acquiring the lock is bounded by `MIGRATE_DDL_LOCK_TIMEOUT_MS`. If it times out, re-run it; nothing is left half-applied. Measure the hold time in the rehearsal.
+11. **After deploy:** `whoami` and a send/read round trip from one identity, plus a check of the Railway logs for lock-timeout errors.
