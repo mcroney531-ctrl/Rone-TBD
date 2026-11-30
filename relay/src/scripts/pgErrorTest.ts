@@ -64,10 +64,12 @@ async function child(name: string) {
   const { pool, withTransaction } = await import("../db.js");
   const out: Record<string, unknown> = {};
   let calls = 0;
+  const { toErrorBody } = await import("../mcpServer.js");
   const capture = async (f: () => Promise<unknown>) => {
     try { out.value = await f(); out.result = "resolved"; }
     catch (e) {
       const err = e as any;
+      out.body = toErrorBody(err); // what a tool caller would receive
       out.result = "rejected"; out.error = err.message; out.code = err.code ?? null;
       out.committed = err.committed; out.reason = err.reason;
       out.causeMessage = err.cause?.message ?? null; out.causeCode = err.cause?.code ?? null;
@@ -131,9 +133,12 @@ async function child(name: string) {
     const first = new Error("first connection error");
     await capture(() => withTransaction(async (c) => {
       calls++;
+      // Each step is recorded, so the check can't pass when an emit throws instead (no listener).
       c.emit("error", first);
       c.emit("error", new Error("second connection error"));
+      out.emitted = 2;
       (c as any)._queryable = false;
+      out.queried = true;
       await c.query("select 1");
     }).catch((e) => { out.identity = e === first || e?.cause === first; throw e; }));
   } else if (name === "killed-mid-query") {
@@ -190,6 +195,55 @@ async function child(name: string) {
     out.reused = next === ackClient;
     next.release();
     await admin(async (c) => c.query("drop table hf_ack"));
+  } else if (name === "idle-in-tx-timeout") {
+    // A real idle-in-transaction timeout (25P03) between queries: definitely not committed.
+    await admin(async (c) => { await c.query("drop table if exists hf_idle"); await c.query("create table hf_idle (id int)"); });
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      await c.query("insert into hf_idle values (1)");
+      await waitClientError(c); // Postgres ends the session after RELAY_IDLE_IN_TX_TIMEOUT_MS
+      await c.query("select 1");
+    }));
+    out.rows = await admin(async (c) => (await c.query("select count(*)::int n from hf_idle")).rows[0].n);
+    await admin(async (c) => c.query("drop table hf_idle"));
+  } else if (name === "socket-reset") {
+    // A transport failure (ECONNRESET on the socket) between queries: definitely not committed.
+    await admin(async (c) => { await c.query("drop table if exists hf_reset"); await c.query("create table hf_reset (id int)"); });
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      await c.query("insert into hf_reset values (1)");
+      const reset = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", errno: -104, syscall: "read" });
+      (c as any).connection.stream.destroy(reset);
+      await waitClientError(c);
+      await c.query("select 1");
+    }));
+    out.rows = await admin(async (c) => (await c.query("select count(*)::int n from hf_reset")).rows[0].n);
+    await admin(async (c) => c.query("drop table hf_reset"));
+  } else if (name === "dead-before-commit") {
+    // The connection is known dead when fn returns: COMMIT can't be sent, so not committed, not "unknown".
+    await admin(async (c) => { await c.query("drop table if exists hf_dead"); await c.query("create table hf_dead (id int)"); });
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      const pid = (await c.query("select pg_backend_pid() as p")).rows[0].p;
+      await c.query("insert into hf_dead values (1)");
+      await terminate(pid);
+      await waitGone(pid);
+      await waitClientError(c);
+      return "returned normally";
+    }));
+    out.rows = await admin(async (c) => (await c.query("select count(*)::int n from hf_dead")).rows[0].n);
+    await admin(async (c) => c.query("drop table hf_dead"));
+  } else if (name === "commit-rolled-back") {
+    // fn swallows an SQL error, so Postgres answers COMMIT with ROLLBACK: nothing was written.
+    await admin(async (c) => { await c.query("drop table if exists hf_rb"); await c.query("create table hf_rb (id int)"); });
+    await capture(() => withTransaction(async (c) => {
+      calls++;
+      await c.query("insert into hf_rb values (1)");
+      try { await c.query("select 1/0"); } catch { /* swallowed on purpose */ }
+      return "looked fine";
+    }));
+    out.rows = await admin(async (c) => (await c.query("select count(*)::int n from hf_rb")).rows[0].n);
+    await admin(async (c) => c.query("drop table hf_rb"));
   } else if (name === "lock-timeout-not-committed") {
     // A definitely-failed write: lock timeout before COMMIT. committed=false, nothing written.
     await admin(async (c) => { await c.query("drop table if exists hf_lock"); await c.query("create table hf_lock (id text primary key, v int)"); await c.query("insert into hf_lock values ('locked', 0)"); });
@@ -204,16 +258,22 @@ async function child(name: string) {
     await capture(() => withTransaction(async () => { calls++; throw mine; }).catch((e) => { out.identity = e === mine; throw e; }));
   } else if (name === "pool-query-killed") {
     // Standalone pool.query (no transaction) killed mid-query.
+    // The query's own outcome is recorded separately from the termination, so a failing
+    // terminate() can't stand in for the query rejecting. The tool-facing body is checked too.
+    const { toErrorBody } = await import("../mcpServer.js");
     const pid = (await pool.query("select pg_backend_pid() as p")).rows[0].p;
-    await capture(() => Promise.all([
-      pool.query("select pg_sleep(30), pg_backend_pid()"),
-      (async () => { await waitActive(pid, "Timeout"); await terminate(pid); })(),
-    ]));
+    const q = pool.query("select pg_sleep(30), pg_backend_pid()").then(
+      () => { out.queryResult = "resolved"; },
+      (e) => { out.queryResult = "rejected"; out.queryCode = e?.code ?? null; out.body = toErrorBody(e); });
+    try { await waitActive(pid, "Timeout"); await terminate(pid); out.terminated = true; }
+    catch (e) { out.terminated = false; out.terminateError = (e as Error).message; }
+    await q;
   } else if (name === "idle-pooled-client") {
     const pid = (await pool.query("select pg_backend_pid() as p")).rows[0].p;
     await terminate(pid);
     await waitGone(pid);
     for (let i = 0; i < 200 && pool.totalCount > 0; i++) await sleep(25);
+    out.emptied = pool.totalCount === 0; // the dead idle client was removed before recovery is checked
     out.result = "survived";
   } else if (name === "ordinary") {
     // Normal commit and rollback are unchanged, and nothing accumulates over many transactions.
@@ -250,15 +310,15 @@ function parent() {
     if (!ok) failures++;
   };
   const self = fileURLToPath(import.meta.url);
-  const run = (name: string) => {
-    const r = spawnSync(process.execPath, [self, "child", name], { env: { ...process.env, RELAY_LOCK_TIMEOUT_MS: "800" }, encoding: "utf8", timeout: 60_000 });
+  const run = (name: string, extraEnv: Record<string, string> = {}) => {
+    const r = spawnSync(process.execPath, [self, "child", name], { env: { ...process.env, RELAY_LOCK_TIMEOUT_MS: "800", ...extraEnv }, encoding: "utf8", timeout: 60_000 });
     const line = (r.stdout ?? "").split("\n").find((l) => l.startsWith("RESULT "));
     const stderr = (r.stderr ?? "");
     return { status: r.status, res: line ? JSON.parse(line.slice(7)) : null, stderr: stderr.slice(0, 300), doubleRelease: /Release called on client which has already been released/.test(stderr) };
   };
   // Process survived, pool healthy afterwards, no double release, nothing left waiting.
   const healthy = (x: ReturnType<typeof run>) =>
-    x.status === 0 && !x.doubleRelease && x.res?.after === 1 && x.res?.txAfter === 2 && x.res?.waiting === 0 && x.res?.total === x.res?.idle;
+    x.status === 0 && !x.doubleRelease && !/already been released/.test(String(x.res?.error ?? "")) && x.res?.after === 1 && x.res?.txAfter === 2 && x.res?.waiting === 0 && x.res?.total === x.res?.idle;
 
   const a = run("idle-in-transaction");
   check(healthy(a) && a.res.result === "rejected" && a.res.calls === 1, "killed between queries: request fails once, process survives, pool healthy", a);
@@ -275,21 +335,38 @@ function parent() {
   check(healthy(g) && g.res.calls === 1 && g.res.reused === false, "error during checkout: no crash, callback once, client discarded", g);
 
   const f = run("first-error-surfaced");
-  check(healthy(f) && f.res.identity === true, "first connection error reaches the caller; a later one doesn't overwrite it", f);
+  check(healthy(f) && f.res.emitted === 2 && f.res.queried === true && f.res.identity === true, "first connection error reaches the caller; a later one doesn't overwrite it", f);
 
   const k = run("killed-mid-query");
   check(healthy(k) && k.res.code === "retryable_not_committed" && k.res.committed === false && k.res.causeCode === "57P01" && k.res.calls === 1,
     "killed mid-query: retryable_not_committed caused by 57P01, callback once, pool healthy", k);
 
   const m = run("killed-during-commit");
-  check(healthy(m) && m.res.code === "outcome_unknown" && m.res.committed === "unknown" && m.res.calls === 1 && m.res.rows === 0,
-    "killed during COMMIT: outcome_unknown (not 'failed'), callback once, no retry", m);
+  check(healthy(m) && m.res.code === "outcome_unknown" && m.res.committed === "unknown" && m.res.calls === 1 && m.res.rows === 0
+    && m.res.body?.error === "outcome_unknown" && m.res.body?.committed === "unknown" && /otherwise re-read/.test(m.res.body?.hint ?? ""),
+    "killed during COMMIT: outcome_unknown (not 'failed'), callback once, no retry; tool body says unknown with a tool-neutral hint", m);
+
+  const notCommitted = (x: ReturnType<typeof run>) => x.res?.code === "retryable_not_committed" && x.res?.committed === false
+    && x.res?.body?.error === "retryable_not_committed" && x.res?.body?.committed === false && x.res?.calls === 1 && x.res?.rows === 0;
+  const it = run("idle-in-tx-timeout", { RELAY_IDLE_IN_TX_TIMEOUT_MS: "300" });
+  check(healthy(it) && notCommitted(it) && it.res.causeCode === "25P03" && it.res.reason === "25P03",
+    "idle-in-transaction timeout (25P03): retryable_not_committed with reason 25P03, nothing written", it);
+  const sr = run("socket-reset");
+  check(healthy(sr) && notCommitted(sr) && sr.res.causeCode === "ECONNRESET" && sr.res.reason === "ECONNRESET",
+    "socket reset (ECONNRESET): retryable_not_committed with reason ECONNRESET, nothing written", sr);
+  const dbc = run("dead-before-commit");
+  check(healthy(dbc) && notCommitted(dbc) && dbc.res.causeCode === "57P01",
+    "connection known dead before COMMIT: retryable_not_committed, not outcome_unknown; nothing written", dbc);
+  const crb = run("commit-rolled-back");
+  check(healthy(crb) && notCommitted(crb) && crb.res.reason === "commit_rolled_back",
+    "COMMIT answered with ROLLBACK (fn swallowed an SQL error): retryable_not_committed, nothing written", crb);
 
   const ack = run("commit-acked-then-lost");
   check(healthy(ack) && ack.res.result === "resolved" && ack.res.value === "ok" && ack.res.rows === 1 && ack.res.calls === 1 && ack.res.reused === false, "COMMIT acknowledged then connection lost: success (it committed), client discarded", ack);
 
   const q = run("pool-query-killed");
-  check(healthy(q) && q.res.result === "rejected", "standalone pool.query killed mid-query: rejects, process survives", q);
+  check(healthy(q) && q.res.terminated === true && q.res.queryResult === "rejected" && q.res.queryCode === "57P01" && q.res.body?.error === "retryable_not_committed" && q.res.body?.committed === false,
+    "standalone pool.query killed mid-query: the query itself rejects with 57P01, tool body says not committed", q);
 
   const lt = run("lock-timeout-not-committed");
   check(healthy(lt) && lt.res.code === "retryable_not_committed" && lt.res.committed === false && lt.res.causeCode === "55P03" && lt.res.rows === 0 && lt.res.calls === 1,
@@ -299,11 +376,11 @@ function parent() {
   check(healthy(ae) && ae.res.identity === true && ae.res.error === "idempotency_conflict" && ae.res.committed === undefined, "application errors pass through unchanged (same object)", ae);
 
   const c = run("idle-pooled-client");
-  check(healthy(c) && c.res.result === "survived", "idle pooled client killed: process survives, pool recovers", c);
+  check(healthy(c) && c.res.result === "survived" && c.res.emptied === true, "idle pooled client killed: process survives, pool recovers", c);
 
   const o = run("ordinary");
   check(healthy(o) && o.res.rows?.n === 200 && o.res.rows?.neg === 0 && o.res.rolledBack === 50, "ordinary commit and rollback unchanged over 250 transactions", o);
-  check(o.res?.listeners !== undefined && o.res.listeners <= 2, "listeners don't accumulate on a reused client", o.res);
+  check(o.res?.listeners !== undefined && o.res.listeners === 1, "exactly one error listener on a checked-out client (the permanent one), none accumulated", o.res);
 
   console.log(failures === 0 ? "ALL PASS" : `${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);

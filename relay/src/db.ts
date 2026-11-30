@@ -71,26 +71,33 @@ export class RelayDbError extends Error {
 }
 
 /** Contention and connection failures worth retrying: lock/statement timeouts, deadlock, serialization, lost connection. */
-export const RETRYABLE_SQLSTATES = new Set(["55P03", "57014", "40P01", "40001", "57P01", "57P02", "57P03", "08000", "08003", "08006"]);
-// Classified by the error itself, never by "the connection was lost": a callback's own
-// error must reach the caller unchanged even if the connection also failed.
-function isRetryable(err: unknown): boolean {
-  const code = (err as { code?: string })?.code;
-  if (code && RETRYABLE_SQLSTATES.has(code)) return true;
-  const msg = err instanceof Error ? err.message : "";
-  return /timeout exceeded when trying to connect|Connection terminated|not queryable/i.test(msg);
-}
+/** Contention that leaves the session usable: lock or statement timeout, deadlock, serialization failure. */
+const CONTENTION_SQLSTATES = new Set(["55P03", "57014", "40P01", "40001"]);
 /**
- * The connection itself is gone or going: admin shutdown, crash, failover, socket loss.
- * Postgres reports a kill as a FATAL error *response* before the socket closes and pg
- * emits 'error', so this can't wait for the event.
+ * The session or connection is gone: admin shutdown, crash, failover, idle-session or
+ * idle-in-transaction timeout, protocol failure. Postgres reports these as a FATAL error
+ * *response* before the socket closes and pg emits 'error', so they can't wait for the event.
  */
-const CONNECTION_SQLSTATES = new Set(["57P01", "57P02", "57P03", "08000", "08003", "08006"]);
+const CONNECTION_SQLSTATES = new Set(["57P01", "57P02", "57P03", "57P05", "25P03", "08000", "08001", "08003", "08004", "08006", "08P01"]);
+/** Node socket failures, which pg passes through with the system error code. */
+const TRANSPORT_CODES = new Set(["ECONNRESET", "EPIPE", "ETIMEDOUT", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ECONNABORTED"]);
+/** Everything a caller can treat as "retryable": contention or a lost connection. */
+export const RETRYABLE_SQLSTATES = new Set([...CONTENTION_SQLSTATES, ...CONNECTION_SQLSTATES]);
+
 function isConnectionError(err: unknown): boolean {
   const code = (err as { code?: string })?.code;
-  if (code) return CONNECTION_SQLSTATES.has(code);
+  if (code && (CONNECTION_SQLSTATES.has(code) || TRANSPORT_CODES.has(code))) return true;
   const msg = err instanceof Error ? err.message : "";
   return /Connection terminated|not queryable|ECONNRESET|EPIPE|socket hang up/i.test(msg);
+}
+// Classified by the error itself, never by "the connection was lost": a callback's own
+// error must reach the caller unchanged even if the connection also failed.
+export function isRetryable(err: unknown): boolean {
+  const code = (err as { code?: string })?.code;
+  if (code && CONTENTION_SQLSTATES.has(code)) return true;
+  if (isConnectionError(err)) return true;
+  const msg = err instanceof Error ? err.message : "";
+  return /timeout exceeded when trying to connect/i.test(msg);
 }
 const reasonOf = (err: unknown) => (err as { code?: string })?.code ?? (err instanceof Error ? err.message.slice(0, 60) : "unknown");
 
@@ -110,7 +117,11 @@ export async function withTransaction<T>(
   try {
     client = await pool.connect();
   } catch (err) {
-    if (isRetryable(err)) throw new RelayDbError("retryable_not_committed", false, "pool_acquire_timeout");
+    // Nothing ran yet. Name the real cause: a server shutdown is not a pool timeout.
+    if (isRetryable(err)) {
+      const timedOut = /timeout exceeded when trying to connect/i.test(err instanceof Error ? err.message : "");
+      throw new RelayDbError("retryable_not_committed", false, timedOut ? "pool_acquire_timeout" : reasonOf(err), err);
+    }
     throw err;
   }
   let broken: Error | undefined;
@@ -119,8 +130,15 @@ export async function withTransaction<T>(
   try {
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     const result = await fn(client);
+    // A connection already known to be dead can't receive COMMIT, so the write definitely
+    // didn't happen. Say so, rather than "outcome unknown".
+    const deadBeforeCommit = connectionErrors.get(client);
+    if (deadBeforeCommit) throw deadBeforeCommit;
     commitSent = true;
-    await client.query("COMMIT");
+    const done = await client.query("COMMIT");
+    // Postgres answers COMMIT with ROLLBACK when the transaction had already failed (fn
+    // caught an SQL error and carried on). Nothing was written.
+    if (done.command !== "COMMIT") throw new RelayDbError("retryable_not_committed", false, "commit_rolled_back");
     // An acknowledged COMMIT is durable even if the connection fails right after.
     return result;
   } catch (err) {
@@ -142,7 +160,9 @@ export async function withTransaction<T>(
       }
     }
     // fn's own error stands. pg's "not queryable" after a lost connection is replaced by
-    // the connection error that caused it.
+    // the connection error that caused it. pg's errors carry no provenance, so this is
+    // recognised by message text: an error fn creates itself with one of those exact
+    // messages, after the connection has failed, is also replaced. No caller does that.
     const first = connectionErrors.get(client);
     const primary = first && first !== err && isConsequentialClientError(err) ? first : err;
     if (lostDuringCommit) throw new RelayDbError("outcome_unknown", "unknown", reasonOf(primary), primary);
