@@ -126,9 +126,12 @@ async function child(name: string) {
     const first = new Error("first connection error");
     await capture(() => withTransaction(async (c) => {
       calls++;
+      // Each step is recorded, so the check can't pass when an emit throws instead (no listener).
       c.emit("error", first);
       c.emit("error", new Error("second connection error"));
+      out.emitted = 2;
       (c as any)._queryable = false;
+      out.queried = true;
       await c.query("select 1");
     }).catch((e) => { out.identity = e === first; throw e; }));
   } else if (name === "killed-mid-query") {
@@ -187,16 +190,21 @@ async function child(name: string) {
     await admin(async (c) => c.query("drop table hf_ack"));
   } else if (name === "pool-query-killed") {
     // Standalone pool.query (no transaction) killed mid-query.
+    // The query's own outcome is recorded separately from the termination, so a failing
+    // terminate() can't stand in for the query rejecting.
     const pid = (await pool.query("select pg_backend_pid() as p")).rows[0].p;
-    await capture(() => Promise.all([
-      pool.query("select pg_sleep(30), pg_backend_pid()"),
-      (async () => { await waitActive(pid, "Timeout"); await terminate(pid); })(),
-    ]));
+    const q = pool.query("select pg_sleep(30), pg_backend_pid()").then(
+      () => { out.queryResult = "resolved"; },
+      (e) => { out.queryResult = "rejected"; out.queryCode = e?.code ?? null; });
+    try { await waitActive(pid, "Timeout"); await terminate(pid); out.terminated = true; }
+    catch (e) { out.terminated = false; out.terminateError = (e as Error).message; }
+    await q;
   } else if (name === "idle-pooled-client") {
     const pid = (await pool.query("select pg_backend_pid() as p")).rows[0].p;
     await terminate(pid);
     await waitGone(pid);
     for (let i = 0; i < 200 && pool.totalCount > 0; i++) await sleep(25);
+    out.emptied = pool.totalCount === 0; // the dead idle client was removed before recovery is checked
     out.result = "survived";
   } else if (name === "ordinary") {
     // Normal commit and rollback are unchanged, and nothing accumulates over many transactions.
@@ -241,7 +249,7 @@ function parent() {
   };
   // Process survived, pool healthy afterwards, no double release, nothing left waiting.
   const healthy = (x: ReturnType<typeof run>) =>
-    x.status === 0 && !x.doubleRelease && x.res?.after === 1 && x.res?.txAfter === 2 && x.res?.waiting === 0 && x.res?.total === x.res?.idle;
+    x.status === 0 && !x.doubleRelease && !/already been released/.test(String(x.res?.error ?? "")) && x.res?.after === 1 && x.res?.txAfter === 2 && x.res?.waiting === 0 && x.res?.total === x.res?.idle;
 
   const a = run("idle-in-transaction");
   check(healthy(a) && a.res.result === "rejected" && a.res.calls === 1, "killed between queries: request fails once, process survives, pool healthy", a);
@@ -257,7 +265,7 @@ function parent() {
   check(healthy(g) && g.res.calls === 1 && g.res.reused === false, "error during checkout: no crash, callback once, client discarded", g);
 
   const f = run("first-error-surfaced");
-  check(healthy(f) && f.res.identity === true, "first connection error reaches the caller; a later one doesn't overwrite it", f);
+  check(healthy(f) && f.res.emitted === 2 && f.res.queried === true && f.res.identity === true, "first connection error reaches the caller; a later one doesn't overwrite it", f);
 
   const k = run("killed-mid-query");
   check(healthy(k) && k.res.result === "rejected" && k.res.code === "57P01" && k.res.calls === 1, "killed mid-query: Postgres's termination error, callback once, pool healthy", k);
@@ -269,10 +277,10 @@ function parent() {
   check(healthy(ack) && ack.res.result === "resolved" && ack.res.value === "ok" && ack.res.rows === 1 && ack.res.calls === 1 && ack.res.reused === false, "COMMIT acknowledged then connection lost: success (it committed), client discarded", ack);
 
   const q = run("pool-query-killed");
-  check(healthy(q) && q.res.result === "rejected", "standalone pool.query killed mid-query: rejects, process survives", q);
+  check(healthy(q) && q.res.terminated === true && q.res.queryResult === "rejected" && q.res.queryCode === "57P01", "standalone pool.query killed mid-query: the query itself rejects with 57P01, process survives", q);
 
   const c = run("idle-pooled-client");
-  check(healthy(c) && c.res.result === "survived", "idle pooled client killed: process survives, pool recovers", c);
+  check(healthy(c) && c.res.result === "survived" && c.res.emptied === true, "idle pooled client killed: process survives, pool recovers", c);
 
   const o = run("ordinary");
   check(healthy(o) && o.res.rows?.n === 200 && o.res.rows?.neg === 0 && o.res.rolledBack === 50, "ordinary commit and rollback unchanged over 250 transactions", o);

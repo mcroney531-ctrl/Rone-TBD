@@ -43,7 +43,10 @@ function isConsequentialClientError(err: unknown): boolean {
  * - The client is released exactly once. A client whose connection failed, or whose
  *   ROLLBACK failed, is destroyed instead of returned to the pool.
  * - The caller sees fn's own error. If that error is only pg reporting a connection that
- *   was already lost, the caller sees the original connection error instead.
+ *   was already lost, the caller sees the original connection error instead. pg's errors
+ *   carry no provenance, so this is recognised by message text: an error fn creates itself
+ *   with one of those exact messages, after the connection has failed, is also replaced.
+ *   No caller does that today.
  * - If COMMIT itself fails because the connection was lost, the transaction may or may not
  *   have committed. This function doesn't claim either; it reports the error as it is.
  */
