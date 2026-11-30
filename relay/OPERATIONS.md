@@ -170,23 +170,37 @@ Off unless `OAUTH_ENABLED=true`. With it off, `/authorize`, `/token`, `/register
 | Variable | Value |
 |---|---|
 | `OAUTH_BASE_URL` | The relay's public https origin, e.g. the staging domain |
-| `OAUTH_AGENT_ID` | The one agent every grant resolves to (`stg-gpt` on staging). It must exist and be `scope = 'restricted'`; startup refuses otherwise, and requests fail closed if it's ever unrestricted. |
+| `OAUTH_AGENT_ID` | The one agent every grant resolves to (`stg-gpt` on staging). It must exist and be `scope = 'restricted'`; startup refuses otherwise, and requests fail closed if it's ever unrestricted. Grants, codes and refreshes are bound to it and to `OAUTH_BASE_URL`'s `/mcp`: after changing either, existing grants stop working (access and refresh refused). Revoke them anyway so the owner page is accurate. |
 | `OAUTH_FINGERPRINT_KEY` | 32+ random characters; keys the `x-openai-session` fingerprints. Sealed variable. |
 | `OAUTH_REDIRECT_HOSTS` | Default `chatgpt.com`. Exact hosts a registered client may redirect to. |
+| `OAUTH_REDIRECT_URIS` | **Set in production.** Comma-separated exact callback URIs (ChatGPT's connector callback). When set, only these are accepted, at registration and on every later use of a stored client. Without it, any https path on an allowed host is accepted. Tightening it retires clients registered under the looser rule. |
+| `OAUTH_ALLOW_LOOPBACK_REDIRECTS` | Tests only. Startup refuses it unless `OAUTH_BASE_URL` is localhost. |
 | `OAUTH_REFRESH_REUSE` | Default `strict`. See below. |
 | `OAUTH_OWNER_RATE_LIMIT` | Default 120 requests per 15 minutes per address on `/owner`. |
 
 **Enabling, in order:**
 1. Deploy with the flag off and confirm 008 applied.
-2. Install an enrollment code. On `<base>/owner/enroll`, tap **Generate code**: the code is created in the browser and stays in that tab, and the page shows its SHA-256. Install the hash with `npm run owner-code enroll -- --hash <sha256>` (database access required; single use, valid 15 minutes from installation). On Railway the CLI refuses to mint a plaintext code.
-   - **Where the code travels:** nowhere until redemption. At redemption, the browser sends it once in the JSON body of `/owner/enroll/options` and `/owner/enroll/verify`, over HTTPS. Railway's edge terminates TLS, so it passes through Railway's proxy in transit, but in a request body, which Railway's HTTP logs don't record. The relay hashes it on arrival and uses only the hash. It is never stored, logged, echoed in an error, or put in a URL. The OAuth test scans the server log and every table for it.
-3. Set the variables above and `OAUTH_ENABLED=true`. Check the log for `oauth enabled for agent …`.
+2. Set the variables above and `OAUTH_ENABLED=true`. Check the log for `oauth enabled for agent …`. (The owner pages only exist with the flag on, so this comes before enrollment. Until a passkey is enrolled, no consent can be approved, so nothing can connect.)
+3. Install an enrollment code. On `<base>/owner/enroll`, tap **Generate code**: the code is created in the browser and stays in that tab, and the page shows its SHA-256. Install the hash with `npm run owner-code enroll -- --hash <sha256>` (database access required; single use, valid 15 minutes from installation). On Railway the CLI refuses to mint a plaintext code.
+   - **Where the code travels:** nowhere until redemption. At redemption, the browser sends it in the JSON body of `/owner/enroll/options` and again of `/owner/enroll/verify`, over HTTPS. Railway's edge terminates TLS, so it passes through Railway's proxy in transit, but in a request body, which Railway's HTTP logs don't record. The relay hashes it on arrival and uses only the hash. It is never stored, logged, echoed in an error, or put in a URL. The OAuth test scans the server log and every table for it. (`owner-code` without `--hash` prints a plaintext code; it refuses to on Railway and is for local use only.)
 4. Back on `<base>/owner/enroll` (same tab), create the passkey. Repeat with a new code for each device you'll approve from, unless your passkeys sync.
 5. Add the connector in ChatGPT with `<base>/mcp`. Consent opens `<base>/owner/consent` and needs a passkey every time, including reconnects.
 
-**Revoking:** use the owner page (`<base>/owner/`, passkey sign-in) for one grant or all. If the page is unavailable, `npm run oauth-grants revoke-all`. Either takes effect on the next request.
+**Revoking:** use the owner page (`<base>/owner/`, passkey sign-in) for one grant or all. If the page is unavailable, `npm run oauth-grants revoke-all`. Either takes effect on the next request. A request already admitted finishes with the access it had when it started.
+- **Revoke all** ends every live grant *and* every approved-but-unexchanged authorization code and pending consent request, in one transaction serialized with approval and code exchange. An approval or exchange already in flight is either finished first (and revoked) or starts afterwards. Nothing approved before revoke-all can create a grant after it.
+- **Registration capacity:** at most 50 registered clients, enforced under a lock. Revoked grants are deleted 30 days after revocation (their history stays in `audit_log`), and a client with no grants left is deleted 30 days after its last use. To free a slot now: `npm run oauth-grants remove-client <client_id>`.
 
-**Recovery** (lost passkeys): generate a code on `/owner/enroll`, install its hash with `npm run owner-code recover -- --hash <sha256>`, then create the new passkey. This revokes every existing passkey and owner session.
+**Recovery** (lost or compromised passkeys): generate a code on `/owner/enroll`, install its hash with `npm run owner-code recover -- --hash <sha256>`, then create the new passkey. This revokes every existing passkey, every owner session and every other outstanding enrollment or recovery code. It also revokes every OAuth grant, unexchanged code and pending request, because anything the old passkeys approved can't be trusted. Reconnect ChatGPT afterwards.
+
+**What a consent grants.** *Observe*: read only, nothing changed. *Participate*: read, send direct messages, and mark its own received messages as pulled or acknowledged. Either way, access follows the identity's R6 project grants at the time of each request, so later grant changes apply to existing connections; the consent page lists the projects as of approval. A client's name on the consent page is what the client registered, not verified; the return host is checked against the redirect policy.
+
+**Owner page protections.** Every owner write, including logout and deny, needs the same-origin `x-relay-owner` header. A consent approval needs a passkey session that's still valid at approval time and a fresh assertion bound to the request, the level and that session. Removing any passkey ends all owner sessions. WebAuthn challenges, codes, tokens and sessions are stored only as SHA-256 hashes. OAuth `state` and redirect URIs are stored as given (protocol data, not secrets). Consent request handles travel in the consent page URL and authorization codes in the callback URL, as OAuth requires; both are single use and short-lived (10 minutes, 60 seconds), and codes are PKCE-bound.
+
+**Idle expiry** counts from the last successful tool call, any tool including `whoami`. A request that crosses the 30-day line while running can't revive the grant.
+
+**Audit.** A failed audit write is logged and never blocks or undoes the action it records; revocation runs before its audit entry.
+
+**Staging fault injection** (`STAGING_FAULT_DROP_SEND_RESPONSES`) is active only with `RELAY_ENVIRONMENT=staging` *and* an `OAUTH_BASE_URL` whose host contains `staging` (or localhost, for tests). Otherwise it is ignored with a startup error line. Each drop is consumed when a `send_message` is dispatched, whether or not it succeeds. **Production must not set either variable.**
 
 **Refresh reuse policy: strict, with evidence.** With five concurrent refreshes of one token, exactly one rotation succeeds. Under `strict`, the others count as reuse and end the grant, so ChatGPT would show "connection expired" and need a passkey reconnect. The OAuth spike saw 16 sequential refreshes and no concurrent ones. Staging tracks `refresh_count` and `last_refresh_at` per grant. If live use shows concurrent refreshes ending grants, the documented alternative is `OAUTH_REFRESH_REUSE=reject_only` (refuse the duplicate, keep the grant). That's a separate decision; it's not the default.
 
@@ -195,8 +209,10 @@ Off unless `OAUTH_ENABLED=true`. With it off, `/authorize`, `/token`, `/register
 - Rolling back to code without OAuth disables OAuth logins, but restricted bearer credentials are unaffected.
 - Rolling back past R6 is a different matter: first revoke OAuth grants (`npm run oauth-grants revoke-all`) and turn the flag off, as the R6 checklist says.
 
-**OAuth suite on Postgres 18:** `test/oauthTest.mjs` passed 117/117 at `289d590` on staging's PG 18.7, run by the `browser-suite-runner` service (`ops/Dockerfile.browser-suite`, Chromium with a virtual passkey). Concurrent-refresh outcome: one winner, and the grant is ended under `strict`.
+**OAuth suite on Postgres 18:** `test/oauthTest.mjs` (133 checks after the security review fixes; 120 at `4deda9b`, 117 at `289d590`) on staging's PG 18.7, run by the `browser-suite-runner` service (`ops/Dockerfile.browser-suite`, Chromium with a virtual passkey). Concurrent-refresh outcome: one winner, and the grant is ended under `strict`.
 
 **Staging:** OAuth enabled on 2026-11-29 for `stg-gpt`, `OAUTH_REFRESH_REUSE=strict`, fault injection disarmed (`STAGING_FAULT_DROP_SEND_RESPONSES=0`).
 
-**Not yet done:** the live ChatGPT validation on staging, dual independent review of this branch, and the production-data migration rehearsal.
+**Live ChatGPT validation on staging:** passed 2026-11-30 at `4deda9b` (six surfaces, Project context, boundary, ambiguous write with ChatGPT's own automatic retry replayed by idempotency, revoke/deny/reconnect).
+
+**Not yet done:** re-check of the security review fixes (including a live reconnect, since the code exchange now requires the exact `redirect_uri`), and the production-data migration rehearsal.

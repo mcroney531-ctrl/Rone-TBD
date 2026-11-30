@@ -39,16 +39,27 @@ const CODE_PREFIX = "rac_";
 /** A grant is idle-expired when its last successful tool call (or creation, if never used) is older than this. */
 const IDLE_SQL = `coalesce(g.last_used_at, g.created_at) < now() - interval '${GRANT_IDLE_DAYS} days'`;
 
+/**
+ * Serializes every step that issues authority (consent approval issuing a code, code
+ * exchange creating a grant) against revoke-all and recovery, so "revoke everything"
+ * can't be outrun by an approval or exchange already in flight.
+ */
+export const ISSUANCE_LOCK = `select pg_advisory_xact_lock(hashtext('agent_relay.oauth_issuance'))`;
+/** Serializes client registration, so the cap holds under concurrency. */
+const REGISTRATION_LOCK = `select pg_advisory_xact_lock(hashtext('agent_relay.oauth_registration'))`;
+
 export interface OAuthCaller {
   grantId: string;
   agentId: string;
   scopes: string[];
 }
 
-function isAllowedRedirect(cfg: OAuthConfig, raw: string): boolean {
+export function isAllowedRedirect(cfg: OAuthConfig, raw: string): boolean {
   let u: URL;
   try { u = new URL(raw); } catch { return false; }
   if (u.username || u.password || u.hash) return false;
+  // With an exact list configured (production), only those callback URIs are accepted.
+  if (cfg.redirectUris.length) return cfg.redirectUris.includes(u.href);
   if (u.protocol === "https:" && cfg.redirectHosts.includes(u.hostname.toLowerCase()) && !u.port) return true;
   if (cfg.allowLoopbackRedirects && u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1")) return true;
   return false;
@@ -75,7 +86,11 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     return {
       async getClient(clientId: string) {
         const r = await pool.query(`select metadata from oauth_clients where client_id = $1`, [clientId]);
-        return r.rows[0]?.metadata as OAuthClientInformationFull | undefined;
+        const meta = r.rows[0]?.metadata as OAuthClientInformationFull | undefined;
+        // Stored clients are re-checked against the current redirect policy, so tightening the
+        // policy retires clients registered under the old one.
+        if (meta && !(meta.redirect_uris ?? []).every((u) => isAllowedRedirect(cfg, String(u)))) return undefined;
+        return meta;
       },
       async registerClient(client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at"> & Partial<OAuthClientInformationFull>) {
         // Public clients only (PKCE): no client secret is ever issued or accepted.
@@ -89,14 +104,18 @@ export class RelayOAuthProvider implements OAuthServerProvider {
         await purgeExpired();
         const clientId = client.client_id ?? randomBytes(16).toString("hex");
         const full = { ...client, client_id: clientId, client_id_issued_at: Math.floor(Date.now() / 1000) } as OAuthClientInformationFull;
-        // The cap is enforced inside the insert so concurrent registrations can't overshoot it.
-        const ins = await pool.query(
-          `insert into oauth_clients (client_id, client_name, redirect_uris, metadata)
-           select $1, $2, $3, $4 where (select count(*) from oauth_clients) < $5
-           returning client_id`,
-          [clientId, client.client_name ?? null, JSON.stringify(uris), JSON.stringify(full), MAX_CLIENTS]
-        );
-        if (ins.rowCount === 0) throw new InvalidClientMetadataError("client registration limit reached");
+        // Count and insert under one lock, so concurrent registrations can't overshoot the cap.
+        const inserted = await withTransaction(async (c) => {
+          await c.query(REGISTRATION_LOCK);
+          const ins = await c.query(
+            `insert into oauth_clients (client_id, client_name, redirect_uris, metadata)
+             select $1, $2, $3, $4 where (select count(*) from oauth_clients) < $5
+             returning client_id`,
+            [clientId, client.client_name ?? null, JSON.stringify(uris), JSON.stringify(full), MAX_CLIENTS]
+          );
+          return (ins.rowCount ?? 0) > 0;
+        });
+        if (!inserted) throw new InvalidClientMetadataError("client registration limit reached");
         await audit("oauth.client_registered", "anonymous", { client_id: clientId, client_name: client.client_name ?? null, redirect_hosts: uris.map((u) => new URL(String(u)).host) });
         return full;
       },
@@ -144,6 +163,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     if (!sameResource(this.cfg, resource)) throw new InvalidTargetError("unknown resource");
     const codeHash = sha256(code);
     const outcome = await withTransaction(async (c) => {
+      await c.query(ISSUANCE_LOCK);
       // Single use: exactly one concurrent exchange can flip used_at.
       const claimed = await c.query(
         `update oauth_codes set used_at = now()
@@ -156,7 +176,11 @@ export class RelayOAuthProvider implements OAuthServerProvider {
         return { replayedGrant: (prior.rows[0]?.grant_id as string | null) ?? null };
       }
       const row = claimed.rows[0];
-      if (redirectUri && redirectUri !== row.redirect_uri) throw new InvalidGrantError("redirect_uri mismatch");
+      // Every authorization here carries a redirect_uri, so the exchange must repeat it exactly
+      // (RFC 6749 4.1.3). Omitted or empty is refused, not skipped.
+      if (redirectUri !== row.redirect_uri) throw new InvalidGrantError("redirect_uri mismatch");
+      // The code must still be for the identity and audience this server is configured for.
+      if (row.agent_id !== this.cfg.agentId || row.resource !== this.cfg.resourceUrl.href) throw new InvalidGrantError("invalid authorization code");
       const g = await c.query(
         `insert into oauth_grants (agent_id, client_id, scopes, resource) values ($1, $2, $3, $4) returning grant_id`,
         [row.agent_id, client.client_id, row.scopes, row.resource]
@@ -182,7 +206,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     const outcome = await withTransaction(async (c) => {
       // Lock the grant first, so a concurrent revocation can't interleave with rotation.
       const found = await c.query(
-        `select t.grant_id, t.status, g.scopes, g.revoked_at, g.client_id, ${IDLE_SQL} as idle
+        `select t.grant_id, t.status, g.scopes, g.revoked_at, g.client_id, g.agent_id, g.resource, ${IDLE_SQL} as idle
            from oauth_refresh_tokens t join oauth_grants g on g.grant_id = t.grant_id
           where t.token_hash = $1
           for update of g`,
@@ -192,6 +216,8 @@ export class RelayOAuthProvider implements OAuthServerProvider {
       const f = found.rows[0];
       if (f.client_id !== client.client_id) return { fail: "unknown" as const };
       if (f.revoked_at) return { fail: "revoked" as const };
+      // A grant for another identity or audience (configuration changed since) can't be refreshed.
+      if (f.agent_id !== this.cfg.agentId || f.resource !== this.cfg.resourceUrl.href) return { fail: "unknown" as const };
       if (f.idle) return { fail: "idle" as const, grantId: f.grant_id as string };
       if (f.status !== "active") return { fail: "reuse" as const, grantId: f.grant_id as string };
       let granted: string[] = f.scopes;
@@ -215,8 +241,9 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     });
     if ("fail" in outcome) {
       if (outcome.fail === "reuse" && outcome.grantId) {
-        await audit("oauth.refresh_reuse_detected", "system", { grant_id: outcome.grantId, policy });
+        // Revoke first: the security action must not depend on the audit write succeeding.
         if (policy === "strict") await revokeGrant(outcome.grantId, "refresh_token_reuse", "system");
+        await audit("oauth.refresh_reuse_detected", "system", { grant_id: outcome.grantId, policy });
       }
       if (outcome.fail === "idle" && outcome.grantId) await revokeGrant(outcome.grantId, "idle_expired", "system");
       throw new InvalidGrantError("invalid refresh token");
@@ -250,7 +277,8 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     );
     if (r.rowCount === 0) return null;
     const row = r.rows[0];
-    if (row.resource !== this.cfg.resourceUrl.href) return null;
+    // Bound to the identity and audience this server is configured for now.
+    if (row.resource !== this.cfg.resourceUrl.href || row.agent_id !== this.cfg.agentId) return null;
     return { grantId: row.grant_id, agentId: row.agent_id, scopes: row.scopes };
   }
 
@@ -279,6 +307,30 @@ async function issueTokens(c: import("pg").PoolClient, grantId: string, scopes: 
   return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TOKEN_TTL_S, refresh_token: refresh, scope: scopes.join(" ") };
 }
 
+/**
+ * Revokes all issued authority in one transaction, under the issuance lock: every live grant
+ * and its tokens, every approved but unexchanged authorization code, and every pending consent
+ * request. An approval or exchange in flight either finishes first (and is revoked here) or
+ * starts after (and sees nothing to use). Pass a client to run inside a larger transaction.
+ */
+export async function revokeAllIssued(reason: string, actor: string, within?: import("pg").PoolClient): Promise<{ grants: number; codes: number; pending: number }> {
+  const work = async (c: import("pg").PoolClient) => {
+    await c.query(ISSUANCE_LOCK);
+    const g = await c.query(`update oauth_grants set revoked_at = now(), revoked_reason = $1 where revoked_at is null returning grant_id`, [reason]);
+    const ids = g.rows.map((r) => r.grant_id as string);
+    if (ids.length) {
+      await c.query(`update oauth_refresh_tokens set status = 'revoked' where grant_id = any($1) and status = 'active'`, [ids]);
+      await c.query(`delete from oauth_access_tokens where grant_id = any($1)`, [ids]);
+    }
+    const codes = await c.query(`update oauth_codes set used_at = now() where used_at is null`);
+    const pending = await c.query(`update oauth_pending_requests set consumed_at = now() where consumed_at is null`);
+    return { grants: ids.length, codes: codes.rowCount ?? 0, pending: pending.rowCount ?? 0 };
+  };
+  const out = within ? await work(within) : await withTransaction(work);
+  if (!within) await audit("oauth.revoked_all", actor, { reason, ...out });
+  return out;
+}
+
 /** Ends a grant and everything issued under it. Takes effect on the next request. Idempotent. */
 export async function revokeGrant(grantId: string, reason: string, actor: string): Promise<boolean> {
   const done = await withTransaction(async (c) => {
@@ -295,12 +347,15 @@ export async function revokeGrant(grantId: string, reason: string, actor: string
   return Boolean(done);
 }
 
-/** Creates a single-use code for an approved request. Called only by the passkey-verified consent step. */
-export async function issueAuthorizationCode(p: {
+/**
+ * Creates a single-use code for an approved request. Called only by the passkey-verified
+ * consent step, inside its transaction (which holds the issuance lock).
+ */
+export async function issueAuthorizationCode(c: import("pg").PoolClient, p: {
   clientId: string; agentId: string; scopes: string[]; redirectUri: string; codeChallenge: string; resource: string;
 }): Promise<string> {
   const code = CODE_PREFIX + newSecret();
-  await pool.query(
+  await c.query(
     `insert into oauth_codes (code_hash, client_id, agent_id, scopes, redirect_uri, code_challenge, resource, expires_at)
      values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))`,
     [sha256(code), p.clientId, p.agentId, p.scopes, p.redirectUri, p.codeChallenge, p.resource, CODE_TTL_S]
@@ -310,7 +365,8 @@ export async function issueAuthorizationCode(p: {
 
 /** Records a successful tool call: the only thing that keeps a grant from idle expiry. */
 export async function touchGrant(grantId: string): Promise<void> {
-  await pool.query(`update oauth_grants set last_used_at = now() where grant_id = $1 and revoked_at is null`, [grantId]);
+  // A grant that went idle while the request ran stays expired: completion can't revive it.
+  await pool.query(`update oauth_grants g set last_used_at = now() where grant_id = $1 and revoked_at is null and not (${IDLE_SQL})`, [grantId]);
 }
 
 /** Diagnostic only. The header is unauthenticated and never used for authorization. */
@@ -340,7 +396,11 @@ export async function purgeExpired(): Promise<void> {
     `delete from oauth_refresh_tokens t using oauth_grants g
       where t.grant_id = g.grant_id and g.revoked_at is not null and g.revoked_at < now() - interval '7 days'`
   );
-  // Clients with no live grant, unused for 30 days (or registered and never used for 1 day).
+  // Revoked grants themselves go after 30 days (their history stays in audit_log), so the
+  // clients that held them can be reclaimed below. Codes keep no reference to them.
+  await pool.query(`update oauth_codes set grant_id = null where grant_id in (select grant_id from oauth_grants where revoked_at < now() - interval '30 days')`);
+  await pool.query(`delete from oauth_grants where revoked_at < now() - interval '30 days'`);
+  // Clients with no grant left, unused for 30 days (or registered and never used for 1 day).
   await pool.query(
     `delete from oauth_clients c
       where not exists (select 1 from oauth_grants g where g.client_id = c.client_id)

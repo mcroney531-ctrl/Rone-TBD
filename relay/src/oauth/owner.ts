@@ -19,7 +19,7 @@ import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db.js";
 import { audit } from "./audit.js";
 import { CHALLENGE_TTL_S, OWNER_SESSION_TTL_S, SCOPE_READ, SCOPE_WRITE, type OAuthConfig } from "./config.js";
-import { issueAuthorizationCode, newSecret, revokeGrant, sha256 } from "./provider.js";
+import { ISSUANCE_LOCK, issueAuthorizationCode, newSecret, revokeAllIssued, revokeGrant, sha256 } from "./provider.js";
 import { ownerPage, OWNER_JS } from "./pages.js";
 
 const COOKIE = "relay_owner";
@@ -42,15 +42,16 @@ async function consumeChallenge(c: PoolClient, challenge: string, purpose: strin
     `update webauthn_challenges set used_at = now()
       where challenge = $1 and purpose = $2 and bound_to = $3 and used_at is null and expires_at > now()
       returning 1`,
-    [challenge, purpose, boundTo]
+    [sha256(challenge), purpose, boundTo]
   );
   if (r.rowCount === 0) throw new OwnerError(400, "challenge_invalid");
 }
 
+/** Challenges are stored as their SHA-256, like every other one-time value here. */
 async function storeChallenge(challenge: string, purpose: string, boundTo: string) {
   await pool.query(
     `insert into webauthn_challenges (challenge, purpose, bound_to, expires_at) values ($1, $2, $3, now() + make_interval(secs => $4))`,
-    [challenge, purpose, boundTo, CHALLENGE_TTL_S]
+    [sha256(challenge), purpose, boundTo, CHALLENGE_TTL_S]
   );
 }
 
@@ -123,10 +124,16 @@ export function ownerRouter(cfg: OAuthConfig): Router {
     return (r.rowCount ?? 0) > 0;
   }
 
-  async function requireSession(req: Request) {
-    // A custom header can't be sent cross-site without a CORS preflight, which this server never grants.
+  // A custom header can't be sent cross-site without a CORS preflight, which this server never grants.
+  function requireOwnerHeader(req: Request) {
     if (req.method !== "GET" && req.get("x-relay-owner") !== "1") throw new OwnerError(403, "missing_owner_header");
+  }
+
+  /** Returns the session's hash, so a consent challenge can be bound to the session that asked for it. */
+  async function requireSession(req: Request): Promise<string> {
+    requireOwnerHeader(req);
     if (!(await sessionValid(req))) throw new OwnerError(401, "owner_login_required");
+    return sha256(cookie(req, COOKIE)!);
   }
 
   // ---------- pages ----------
@@ -173,18 +180,25 @@ export function ownerRouter(cfg: OAuthConfig): Router {
       if (!v.verified) throw new OwnerError(400, "registration_verification_failed");
       const cred = v.registrationInfo.credential;
       let revoked = 0;
+      let issued = { grants: 0, codes: 0, pending: 0 };
       if (purpose === "recover") {
+        // Recovery assumes the old passkeys may be compromised: everything they could have
+        // approved goes too (connections, unexchanged codes, pending requests), as do other
+        // outstanding enrollment and recovery codes. The owner reconnects ChatGPT afterwards.
         revoked = (await c.query(`update owner_passkeys set revoked_at = now() where revoked_at is null`)).rowCount ?? 0;
         await c.query(`update owner_sessions set revoked_at = now() where revoked_at is null`);
+        await c.query(`update owner_enrollment_codes set used_at = now() where used_at is null`);
+        issued = await revokeAllIssued("owner_recovery", "owner", c);
       }
       await c.query(
         `insert into owner_passkeys (credential_id, public_key, counter, transports, label) values ($1, $2, $3, $4, $5)`,
         [cred.id, Buffer.from(cred.publicKey), cred.counter, cred.transports?.length ? cred.transports : null, label]
       );
-      return { purpose, credentialId: cred.id, revoked };
+      return { purpose, credentialId: cred.id, revoked, issued };
     });
     await audit(result.purpose === "recover" ? "owner.passkey_recovered" : "owner.passkey_enrolled", "owner",
-      { credential_id_prefix: result.credentialId.slice(0, 8), label, previous_passkeys_revoked: result.revoked });
+      { credential_id_prefix: result.credentialId.slice(0, 8), label, previous_passkeys_revoked: result.revoked,
+        ...(result.purpose === "recover" ? { grants_revoked: result.issued.grants, codes_revoked: result.issued.codes, pending_revoked: result.issued.pending } : {}) });
     res.json({ ok: true, purpose: result.purpose });
   }));
 
@@ -216,6 +230,7 @@ export function ownerRouter(cfg: OAuthConfig): Router {
   }));
 
   r.post("/logout", wrap(async (req, res) => {
+    requireOwnerHeader(req);
     const s = cookie(req, COOKIE);
     if (s) await pool.query(`update owner_sessions set revoked_at = now() where session_hash = $1`, [sha256(s)]);
     res.clearCookie(COOKIE, { path: "/owner" });
@@ -259,8 +274,9 @@ export function ownerRouter(cfg: OAuthConfig): Router {
   }));
 
   r.post("/consent/options", wrap(async (req, res) => {
-    // Approval needs both: a signed-in owner who has seen the details, and a fresh assertion bound to this request.
-    await requireSession(req);
+    // Approval needs both: a signed-in owner who has seen the details, and a fresh assertion
+    // bound to this request, this level and this owner session.
+    const session = await requireSession(req);
     const requestId = String(req.body?.request ?? "");
     const level = String(req.body?.level ?? "");
     const p = await pending(requestId);
@@ -271,19 +287,25 @@ export function ownerRouter(cfg: OAuthConfig): Router {
       rpID, userVerification: "required",
       allowCredentials: keys.map((k) => ({ id: k.credential_id, transports: k.transports?.length ? k.transports : undefined })),
     });
-    await storeChallenge(options.challenge, "consent", `${sha256(requestId)}:${level}`);
+    await storeChallenge(options.challenge, "consent", `${sha256(requestId)}:${level}:${session}`);
     res.json(options);
   }));
 
   r.post("/consent/approve", wrap(async (req, res) => {
-    await requireSession(req);
+    const session = await requireSession(req);
     const requestId = String(req.body?.request ?? "");
     const level = String(req.body?.level ?? "");
     const response = req.body?.response;
     const challenge = clientChallenge(response);
     const out = await withTransaction(async (c) => {
-      // The challenge only approves this request at this level, once.
-      await consumeChallenge(c, challenge, "consent", `${sha256(requestId)}:${level}`);
+      // Serialized with revoke-all and recovery: an approval either completes (code issued)
+      // before them, and is revoked by them, or starts after them.
+      await c.query(ISSUANCE_LOCK);
+      // The session must still be valid now, not just when the request arrived.
+      const live = await c.query(`select 1 from owner_sessions where session_hash = $1 and revoked_at is null and expires_at > now()`, [session]);
+      if (live.rowCount === 0) throw new OwnerError(401, "owner_login_required");
+      // The challenge only approves this request at this level, from this session, once.
+      await consumeChallenge(c, challenge, "consent", `${sha256(requestId)}:${level}:${session}`);
       const claimed = await c.query(
         `update oauth_pending_requests set consumed_at = now()
           where request_hash = $1 and consumed_at is null and expires_at > now()
@@ -294,12 +316,13 @@ export function ownerRouter(cfg: OAuthConfig): Router {
       const p = claimed.rows[0];
       const scopes = levelScopes(level, p.scopes);
       const credentialId = await verifyAssertion(c, response, challenge);
-      return { p, scopes, credentialId };
+      const code = await issueAuthorizationCode(c, {
+        clientId: p.client_id, agentId: cfg.agentId, scopes,
+        redirectUri: p.redirect_uri, codeChallenge: p.code_challenge, resource: p.resource,
+      });
+      return { p, scopes, credentialId, code };
     });
-    const code = await issueAuthorizationCode({
-      clientId: out.p.client_id, agentId: cfg.agentId, scopes: out.scopes,
-      redirectUri: out.p.redirect_uri, codeChallenge: out.p.code_challenge, resource: out.p.resource,
-    });
+    const code = out.code;
     await audit("oauth.consent_approved", "owner", { client_id: out.p.client_id, agent_id: cfg.agentId, scopes: out.scopes, credential_id_prefix: out.credentialId.slice(0, 8) });
     const u = new URL(out.p.redirect_uri);
     u.searchParams.set("code", code);
@@ -308,6 +331,8 @@ export function ownerRouter(cfg: OAuthConfig): Router {
   }));
 
   r.post("/consent/deny", wrap(async (req, res) => {
+    // No session needed to say no, but it must come from this page, not a cross-site post.
+    requireOwnerHeader(req);
     const requestId = String(req.body?.request ?? "");
     const claimed = await pool.query(
       `update oauth_pending_requests set consumed_at = now() where request_hash = $1 and consumed_at is null returning client_id, redirect_uri, state`,
@@ -342,14 +367,17 @@ export function ownerRouter(cfg: OAuthConfig): Router {
 
   r.post("/api/grants/revoke-all", wrap(async (req, res) => {
     await requireSession(req);
-    const live = await pool.query(`select grant_id from oauth_grants where revoked_at is null`);
-    for (const row of live.rows) await revokeGrant(row.grant_id, "owner_revoked_all", "owner");
-    res.json({ revoked: live.rowCount });
+    // Grants, and also approved-but-unexchanged codes and pending requests, in one step.
+    const out = await revokeAllIssued("owner_revoked_all", "owner");
+    res.json({ revoked: out.grants, codes_revoked: out.codes, pending_revoked: out.pending });
   }));
 
   r.post("/api/passkeys/:id/revoke", wrap(async (req, res) => {
     await requireSession(req);
     const k = await pool.query(`update owner_passkeys set revoked_at = now() where credential_id = $1 and revoked_at is null returning label`, [String(req.params.id)]);
+    // Sessions aren't tied to a key, so removing any passkey ends every owner session,
+    // including any opened with the removed key. Sign in again with a remaining one.
+    if (k.rowCount) await pool.query(`update owner_sessions set revoked_at = now() where revoked_at is null`);
     if (k.rowCount) await audit("owner.passkey_revoked", "owner", { credential_id_prefix: String(req.params.id).slice(0, 8), label: k.rows[0].label });
     res.json({ revoked: Boolean(k.rowCount) });
   }));

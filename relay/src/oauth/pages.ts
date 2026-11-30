@@ -89,18 +89,19 @@ if (page === "consent") {
   (async () => {
     let d; try { d = await api("/consent/details?request=" + encodeURIComponent(request)); } catch (e) { say("This request has expired or was already used. Start again from ChatGPT.", true); return; }
     if (!d.signed_in) {
-      app.innerHTML = '<div class="card"><p><b>' + esc(d.client_name) + '</b> is asking to connect to the Relay.</p><p class="mut">Returns to: ' + esc(d.redirect_host) +
+      app.innerHTML = '<div class="card"><p><b>' + esc(d.client_name) + '</b> <span class="mut">(name given by the client, not verified)</span> is asking to connect to the Relay.</p><p class="mut">Returns to: ' + esc(d.redirect_host) +
         '</p><p class="mut">Sign in as the owner to see what it would get access to.</p></div><button class="primary" id="in">Sign in with passkey</button><button id="no">Deny</button>';
       document.getElementById("in").onclick = run(async () => { await api("/login/verify", { response: await get(await api("/login/options", {})) }); location.reload(); });
       document.getElementById("no").onclick = run(async () => { const r = await api("/consent/deny", { request }); location.href = r.redirect; });
       return;
     }
     const canWrite = d.requested_scopes.includes("relay.write");
-    app.innerHTML = '<div class="card"><p><b>' + esc(d.client_name) + '</b> wants to connect to the Relay as <code>' + esc(d.agent_id) + '</code>.</p>' +
-      '<p class="mut">Returns to: ' + esc(d.redirect_host) + '</p><p class="mut">Projects this identity can reach: ' +
-      (d.projects.length ? d.projects.map((p) => esc(p.project_id) + " (" + esc(p.access) + ")").join(", ") : "none") + '</p></div>' +
-      '<label class="opt"><input type="radio" name="lvl" value="observe" ' + (canWrite ? "" : "checked") + '> Observe: read only</label>' +
-      (canWrite ? '<label class="opt"><input type="radio" name="lvl" value="participate" checked> Participate: read, and send direct messages</label>' : "") +
+    app.innerHTML = '<div class="card"><p><b>' + esc(d.client_name) + '</b> <span class="mut">(name given by the client, not verified)</span> wants to connect to the Relay as <code>' + esc(d.agent_id) + '</code>.</p>' +
+      '<p class="mut">Returns to: ' + esc(d.redirect_host) + '</p><p class="mut">Projects this identity can reach now: ' +
+      (d.projects.length ? d.projects.map((p) => esc(p.project_id) + " (" + esc(p.access) + ")").join(", ") : "none") +
+      '. The connection follows this identity\'s project access at each request, so later changes to that access apply to it too.</p></div>' +
+      '<label class="opt"><input type="radio" name="lvl" value="observe" ' + (canWrite ? "" : "checked") + '> Observe: read only. Nothing is changed.</label>' +
+      (canWrite ? '<label class="opt"><input type="radio" name="lvl" value="participate" checked> Participate: read, send direct messages, and mark its messages as received and acknowledged</label>' : "") +
       '<button class="primary" id="ok">Approve with passkey</button><button id="no">Deny</button>';
     document.getElementById("ok").onclick = run(async () => {
       const level = document.querySelector("input[name=lvl]:checked").value;

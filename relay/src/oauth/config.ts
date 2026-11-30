@@ -27,6 +27,8 @@ export interface OAuthConfig {
   agentId: string;
   /** Exact hostnames a dynamically registered client may redirect to. */
   redirectHosts: string[];
+  /** If set, the only callback URIs accepted (exact match). Set this in production. */
+  redirectUris: string[];
   /** Tests only: also allow http://localhost / 127.0.0.1 redirects. */
   allowLoopbackRedirects: boolean;
   /** HMAC key for x-openai-session fingerprints. */
@@ -47,6 +49,7 @@ export function loadOAuthConfig(env = process.env): OAuthConfig {
     resourceUrl: new URL(`${base}/mcp`),
     agentId: env.OAUTH_AGENT_ID ?? "",
     redirectHosts: (env.OAUTH_REDIRECT_HOSTS ?? "chatgpt.com").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean),
+    redirectUris: (env.OAUTH_REDIRECT_URIS ?? "").split(",").map((u) => u.trim()).filter(Boolean).map((u) => new URL(u).href),
     allowLoopbackRedirects: env.OAUTH_ALLOW_LOOPBACK_REDIRECTS === "1",
     fingerprintKey: env.OAUTH_FINGERPRINT_KEY ?? "",
     refreshReuse: reuse === "reject_only" ? "reject_only" : "strict",

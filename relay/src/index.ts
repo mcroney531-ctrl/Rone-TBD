@@ -16,8 +16,14 @@ app.use("/admin", adminRouter);
 // Staging-only fault injection for the ambiguous-write test: drop the response to the next N OAuth
 // send_message calls after they commit, so the client sees a failure for a write that happened.
 // Inert unless RELAY_ENVIRONMENT=staging. Logs only that a drop happened, never content or tokens.
-let stagingDropsLeft =
-  process.env.RELAY_ENVIRONMENT === "staging" ? Math.max(0, Math.floor(Number(process.env.STAGING_FAULT_DROP_SEND_RESPONSES ?? 0)) || 0) : 0;
+// Two independent conditions: the environment label, and a base URL that is a staging host
+// (or localhost, for the test suite). Production fails both. Each drop is counted when the
+// send is dispatched, not when it succeeds, so arm exactly as many as the test needs.
+const faultRequested = Math.max(0, Math.floor(Number(process.env.STAGING_FAULT_DROP_SEND_RESPONSES ?? 0)) || 0);
+const faultHost = (() => { try { return new URL(process.env.OAUTH_BASE_URL ?? "").hostname; } catch { return ""; } })();
+const faultAllowed = process.env.RELAY_ENVIRONMENT === "staging" && (faultHost.includes("staging") || faultHost === "localhost" || faultHost === "127.0.0.1");
+if (faultRequested > 0 && !faultAllowed) console.error("STAGING_FAULT_DROP_SEND_RESPONSES is set but ignored: not a staging deployment");
+let stagingDropsLeft = faultAllowed ? faultRequested : 0;
 const callsTool = (body: unknown, name: string) =>
   (Array.isArray(body) ? body : [body]).some((m: any) => m?.method === "tools/call" && m?.params?.name === name);
 

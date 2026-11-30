@@ -26,7 +26,10 @@ export class OAuthTokenInvalid extends Error {}
 export async function assertOAuthReady(cfg: OAuthConfig): Promise<void> {
   if (!cfg.agentId) throw new Error("OAUTH_ENABLED=true requires OAUTH_AGENT_ID");
   if (!cfg.fingerprintKey || cfg.fingerprintKey.length < 32) throw new Error("OAUTH_ENABLED=true requires OAUTH_FINGERPRINT_KEY (32+ chars)");
-  if (cfg.baseUrl.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(cfg.baseUrl.hostname)) throw new Error("OAUTH_BASE_URL must be https");
+  const local = ["localhost", "127.0.0.1"].includes(cfg.baseUrl.hostname);
+  if (cfg.baseUrl.protocol !== "https:" && !local) throw new Error("OAUTH_BASE_URL must be https");
+  // Loopback callbacks are for the local test suite only.
+  if (cfg.allowLoopbackRedirects && !local) throw new Error("OAUTH_ALLOW_LOOPBACK_REDIRECTS is only allowed with a localhost OAUTH_BASE_URL");
   const a = await pool.query(`select scope from agents where agent_id = $1`, [cfg.agentId]);
   if (a.rowCount === 0) throw new Error(`OAUTH_AGENT_ID ${cfg.agentId} does not exist`);
   if (a.rows[0].scope !== "restricted") throw new Error(`OAUTH_AGENT_ID ${cfg.agentId} must be scope=restricted`);
@@ -59,8 +62,8 @@ export function mountOAuth(app: Express, cfg: OAuthConfig): OAuthFrontDoor {
     resourceMetadataUrl,
     async resolve(token, _req) {
       if (!token.startsWith(ACCESS_PREFIX)) return null;
-      const oc = await provider.verify(token);
-      if (!oc) throw new OAuthTokenInvalid("invalid_token");
+      const oc = await provider.verify(token); // also checks the grant's identity and audience against current config
+      if (!oc || oc.agentId !== cfg.agentId) throw new OAuthTokenInvalid("invalid_token");
       const a = await pool.query(`select display_name, kind, scope from agents where agent_id = $1`, [oc.agentId]);
       // Defense in depth: an OAuth identity that is no longer restricted is refused outright.
       if (a.rowCount === 0 || a.rows[0].scope !== "restricted") throw new OAuthTokenInvalid("invalid_token");

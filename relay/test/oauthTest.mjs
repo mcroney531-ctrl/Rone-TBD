@@ -91,7 +91,8 @@ async function tool(accessToken, name, args, headers) {
   const r = await mcpRaw(accessToken, "tools/call", { name, arguments: args }, headers);
   if (r.status !== 200) return { http: r.status, www: r.www, error: r.body?.error };
   const res = r.body?.result;
-  const parsed = JSON.parse(res?.content?.[0]?.text ?? "{}");
+  if (!res || !Array.isArray(res.content)) return { http: 200, error: "no_mcp_result" }; // never count a malformed 200 as success
+  const parsed = JSON.parse(res.content[0]?.text ?? "{}");
   return res?.isError ? { http: 200, error: parsed.error } : { http: 200, ok: true, data: parsed };
 }
 const pkce = () => { const verifier = keep(randomBytes(32).toString("base64url")); return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") }; };
@@ -106,6 +107,8 @@ async function newAuthenticator() {
 let callbackWaiter = null;
 const callbackServer = http.createServer((req, res) => {
   res.writeHead(200, { "content-type": "text/plain" }); res.end("callback");
+  // Only the registered callback path counts (a browser also asks for /favicon.ico etc.).
+  if (new URL(req.url, "http://x").pathname !== "/cb") return;
   if (callbackWaiter) { const w = callbackWaiter; callbackWaiter = null; w(`http://localhost:${PORT + 100}${req.url}`); }
 });
 async function captureCallback(action) {
@@ -144,6 +147,7 @@ async function main() {
   // ---------- seed ----------
   await db.query(`insert into agents (agent_id, display_name, kind, scope) values ($1, $1, 'gpt', 'restricted')`, [GPT]);
   await db.query(`insert into agents (agent_id, display_name, kind) values ($1, $1, 'claude')`, [A]);
+  await db.query(`insert into agents (agent_id, display_name, kind, scope) values ($1, $1, 'gpt', 'restricted')`, [GPT + "-other"]);
   const bearerA = keep(randomBytes(32).toString("base64url"));
   await db.query(`insert into agent_credentials (agent_id, token_hash, label) values ($1, $2, 'oauth-test')`, [A, createHash("sha256").update(bearerA).digest("hex")]);
   for (const p of [P, PO, Q]) { await db.query(`insert into projects (project_id) values ($1)`, [p]); await db.query(`insert into project_state (project_id) values ($1)`, [p]); }
@@ -315,7 +319,11 @@ async function main() {
   const a1 = await authorize(client);
   check(!!a1.code && a1.state === "st-" + run, "approve with passkey returns a code and the state");
   const wrongVerifier = await token({ grant_type: "authorization_code", code: a1.code, code_verifier: pkce().verifier, client_id: client.client_id, redirect_uri: CB });
-  check(wrongVerifier.status === 400, "wrong PKCE verifier refused", wrongVerifier.status);
+  check(!!a1.code && wrongVerifier.status === 400 && wrongVerifier.error === "invalid_grant", "wrong PKCE verifier refused (invalid_grant, with a valid code)", { status: wrongVerifier.status, error: wrongVerifier.error });
+  for (const [label, ru] of [["omitted", undefined], ["empty", ""], ["different", CB + "x"]]) {
+    const r = await token({ grant_type: "authorization_code", code: a1.code, code_verifier: a1.verifier, client_id: client.client_id, redirect_uri: ru, resource: RESOURCE });
+    check(r.status === 400 && r.error === "invalid_grant", `code exchange with redirect_uri ${label}: refused (invalid_grant)`, { status: r.status, error: r.error });
+  }
   const wrongAud = await token({ grant_type: "authorization_code", code: a1.code, code_verifier: a1.verifier, client_id: client.client_id, redirect_uri: CB, resource: "https://evil.example/mcp" });
   check(wrongAud.status === 400 && wrongAud.error === "invalid_target", "token for a foreign resource refused", wrongAud.error);
   const t1 = await token({ grant_type: "authorization_code", code: a1.code, code_verifier: a1.verifier, client_id: client.client_id, redirect_uri: CB, resource: RESOURCE });
@@ -434,6 +442,14 @@ async function main() {
     check((await tool(n.access_token, "whoami", {})).http === 401, "strict policy: reuse revokes the whole grant, including the newest tokens");
     const aud = await db.query(`select 1 from audit_log where kind = 'oauth.refresh_reuse_detected'`);
     check(aud.rowCount >= 1, "refresh reuse is audited");
+    // A failing audit write must not keep a reused grant alive.
+    await db.query(`create or replace function oa_fail_audit() returns trigger language plpgsql as $$ begin if new.kind = 'oauth.refresh_reuse_detected' then raise exception 'injected audit failure'; end if; return new; end $$`);
+    await db.query(`create trigger oa_fail_audit before insert on audit_log for each row execute function oa_fail_audit()`);
+    const ta = await login(client);
+    const na = await token({ grant_type: "refresh_token", refresh_token: ta.refresh_token, client_id: client.client_id });
+    const reuseA = await token({ grant_type: "refresh_token", refresh_token: ta.refresh_token, client_id: client.client_id });
+    await db.query(`drop trigger oa_fail_audit on audit_log`); await db.query(`drop function oa_fail_audit()`);
+    check(na.status === 200 && reuseA.status === 400 && (await tool(na.access_token, "whoami", {})).http === 401, "audit write failing: reuse still revokes the grant (newest token refused)", { reuse: reuseA.status });
     // Reuse detected long after rotation: rotated hashes are kept for the grant's lifetime.
     const t2 = await login(client);
     const n2 = await token({ grant_type: "refresh_token", refresh_token: t2.refresh_token, client_id: client.client_id });
@@ -501,9 +517,23 @@ async function main() {
   check(rv.revoked === true && afterRevoke.http === 401 && /invalid_token/.test(afterRevoke.www ?? ""), "owner-page revoke takes effect on the next request (401 invalid_token)");
   check((await token({ grant_type: "refresh_token", refresh_token: live.refresh_token, client_id: client.client_id })).status === 400, "revoked grant can't refresh");
   const l2 = await login(client), l3 = await login(client);
+  const unexchanged = await authorize(client); // approved, not yet exchanged
   await page.goto(`${BASE}/owner/`);
   const all = await page.evaluate(async () => (await fetch(`/owner/api/grants/revoke-all`, { method: "POST", headers: { "x-relay-owner": "1" } })).json());
   check(all.revoked >= 2 && (await tool(l2.access_token, "whoami", {})).http === 401 && (await tool(l3.access_token, "whoami", {})).http === 401, "revoke all ends every live grant", all);
+  const late = await token({ grant_type: "authorization_code", code: unexchanged.code, code_verifier: unexchanged.verifier, client_id: client.client_id, redirect_uri: CB, resource: RESOURCE });
+  check(all.codes_revoked >= 1 && late.status === 400 && late.error === "invalid_grant", "revoke all also voids an approved code not yet exchanged (it can't create a grant afterwards)", { codes: all.codes_revoked, status: late.status });
+  const denyNoHeader = await fetch(`${BASE}/owner/consent/deny`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: "x" }) });
+  const logoutNoHeader = await fetch(`${BASE}/owner/logout`, { method: "POST" });
+  check(denyNoHeader.status === 403 && logoutNoHeader.status === 403, "deny and logout need the same-origin header too", [denyNoHeader.status, logoutNoHeader.status]);
+  const ch = await db.query(`select challenge from webauthn_challenges`);
+  check(ch.rowCount > 0 && ch.rows.every((r) => /^[0-9a-f]{64}$/.test(r.challenge)), "WebAuthn challenges are stored only as SHA-256 hashes", { n: ch.rowCount });
+  {
+    await db.query(`insert into owner_passkeys (credential_id, public_key, counter, label) values ($1, '\\x00', 0, 'spare')`, ["spare-" + run]);
+    const removed = await page.evaluate(async (id) => (await fetch(`/owner/api/passkeys/${encodeURIComponent(id)}/revoke`, { method: "POST", headers: { "x-relay-owner": "1" } })).json(), "spare-" + run);
+    const liveSessions = (await db.query(`select count(*)::int n from owner_sessions where revoked_at is null and expires_at > now()`)).rows[0].n;
+    check(removed.revoked === true && liveSessions === 0, "removing a passkey ends owner sessions", { removed, liveSessions });
+  }
 
   // ---------- recovery: a new passkey, every old one revoked ----------
   {
@@ -524,8 +554,18 @@ async function main() {
 
   // ---------- bounded registration ----------
   {
+    // A client whose only grant was revoked long ago is reclaimed by cleanup.
+    const old = `old-client-${run}`;
+    await db.query(`insert into oauth_clients (client_id, client_name, redirect_uris, metadata, created_at, last_used_at) values ($1, 'old', '[]', '{}', now() - interval '60 days', now() - interval '45 days')`, [old]);
+    await db.query(`insert into oauth_grants (agent_id, client_id, scopes, resource, created_at, revoked_at, revoked_reason) values ($1, $2, '{relay.read}', $3, now() - interval '60 days', now() - interval '45 days', 'test')`, [GPT, old, RESOURCE]);
+    const { purgeExpired } = await import(path.join(ROOT, "dist/oauth/provider.js"));
+    await purgeExpired();
+    check((await db.query(`select 1 from oauth_clients where client_id = $1`, [old])).rowCount === 0, "a client whose grants were revoked long ago is reclaimed, freeing its slot");
     const n = (await db.query(`select count(*)::int n from oauth_clients`)).rows[0].n;
-    for (let i = n; i < 50; i++) await db.query(`insert into oauth_clients (client_id, client_name, redirect_uris, metadata) values ($1, 'filler', '[]', '{}')`, [`filler-${i}-${run}`]);
+    for (let i = n; i < 49; i++) await db.query(`insert into oauth_clients (client_id, client_name, redirect_uris, metadata) values ($1, 'filler', '[]', '{}')`, [`filler-${i}-${run}`]);
+    const race = await Promise.all(Array.from({ length: 6 }, (_, i) => register({ client_name: "race-" + i, redirect_uris: [CB], token_endpoint_auth_method: "none" })));
+    const total = (await db.query(`select count(*)::int n from oauth_clients`)).rows[0].n;
+    check(race.filter((r) => r.status === 201).length === 1 && total === 50, "6 concurrent registrations for the last slot: exactly one succeeds, the cap holds at 50", { ok: race.filter((r) => r.status === 201).length, total });
     const over = await register({ client_name: "one-too-many", redirect_uris: [CB], token_endpoint_auth_method: "none" });
     check(over.status === 400 && /limit/.test(over.error_description ?? ""), "client registration past the cap of 50 gets a clean 400", { status: over.status, d: over.error_description });
   }
@@ -542,6 +582,15 @@ async function main() {
   check(!serverLog.includes("staging fault"), "fault injection is inert outside RELAY_ENVIRONMENT=staging, even when armed");
   srv.child.kill();
   await srv.done;
+
+  // ---------- configuration change: grants are bound to the configured identity ----------
+  {
+    const other = startServer({ OAUTH_AGENT_ID: GPT + "-other" });
+    check(await other.ready, "server starts configured for a different restricted identity");
+    check((await tool(survivor.access_token, "whoami", {})).http === 401, "after OAUTH_AGENT_ID changes, an existing grant's access token is refused");
+    check((await token({ grant_type: "refresh_token", refresh_token: survivor.refresh_token, client_id: client.client_id })).status === 400, "after OAUTH_AGENT_ID changes, an existing grant can't refresh");
+    other.child.kill(); await other.done;
+  }
 
   // ---------- ambiguous write (staging fault injection) ----------
   {
