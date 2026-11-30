@@ -82,10 +82,15 @@ async function main() {
   check((afterRevoke as any).replayed === false, "access removed: reusing a historical key from the revoked project reveals nothing", afterRevoke);
   const rs = await Promise.allSettled(Array.from({ length: 10 }, () => sendMessage(a, { project_id: "h-p", to_agent_id: "h-r", body: { t: "c" }, idempotency_key: "K9" })));
   const rows = (await pool.query(`select count(*)::int n from messages where from_agent_id = 'h-a' and idempotency_key = 'K9'`)).rows[0].n;
-  check(rows === 1 && rs.every((x) => x.status === "fulfilled"), "10 concurrent sends with one key after 009: one row, the rest replay", { rows });
+  const vals = rs.flatMap((x) => (x.status === "fulfilled" ? [x.value] : []));
+  const ids = new Set(vals.map((v) => v.message_id));
+  check(rows === 1 && vals.length === 10 && ids.size === 1 && vals.filter((v) => v.replayed === false).length === 1,
+    "10 concurrent sends with one key after 009: one row, every call returns that message, exactly one not a replay", { rows, fulfilled: vals.length, ids: ids.size, fresh: vals.filter((v) => v.replayed === false).length });
   await withTransaction((cl) => recordEvent(cl, "h-p", "h-a", "post", {}));
-  const cur = (await listEvents(r, { project_id: "h-p" })).events.map((e: any) => e.seq);
-  check(cur.every((v: number, i: number) => v === i + 1), "restricted cursor continues contiguously across the migration", cur);
+  const cur = (await listEvents(r, { project_id: "h-p", limit: 500 })).events.map((e: any) => e.seq);
+  const total = Number((await pool.query(`select count(*) n from events where project_id = 'h-p'`)).rows[0].n);
+  check(cur.length === total && total > 0 && cur.every((v: number, i: number) => v === i + 1) && cur[cur.length - 1] === total,
+    "restricted cursor continues contiguously across the migration, through the newest event", { got: cur.length, total });
   await pool.end();
 
   const cleanup = new pg.Client({ connectionString: process.env.PG_ADMIN_URL }); await cleanup.connect();

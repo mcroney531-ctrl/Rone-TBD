@@ -3,7 +3,7 @@ import { withTransaction } from "../db.js";
 import { recordEvent } from "../projects.js";
 import { assertSameProjectDecisionRef, filterDecisionRef } from "../refs.js";
 import type { AuthenticatedAgent } from "../auth.js";
-import { isRestricted, missing, NotFoundError, requireProject, requireUnrestricted } from "../authz.js";
+import { isRestricted, missing, NotFoundError, requireProject, requireReadScope, requireUnrestricted } from "../authz.js";
 import { globalSeqFor } from "../authz.js";
 
 export const getThreadSchema = z.object({
@@ -71,6 +71,7 @@ async function markPulledForCaller(
 }
 
 export async function getThread(caller: AuthenticatedAgent, input: z.infer<typeof getThreadSchema>) {
+  requireReadScope(caller); // before any lookup, including the unrestricted empty-thread answer
   return withTransaction(async (client) => {
     // Authorize from one indexed metadata row before touching any content, so a
     // denial costs the same whatever the hidden thread holds (review finding B3).
@@ -124,6 +125,7 @@ export async function getThread(caller: AuthenticatedAgent, input: z.infer<typeo
 }
 
 export async function getMessage(caller: AuthenticatedAgent, input: z.infer<typeof getMessageSchema>) {
+  requireReadScope(caller); // before any lookup
   return withTransaction(async (client) => {
     const head = await client.query(`select project_id from messages where message_id = $1`, [input.message_id]);
     if (head.rowCount === 0) {

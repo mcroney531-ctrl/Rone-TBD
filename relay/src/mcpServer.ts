@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AuthenticatedAgent } from "./auth.js";
-import { RelayDbError, RETRYABLE_SQLSTATES } from "./db.js";
+import { RelayDbError, isRetryable } from "./db.js";
 import { requireReadScope } from "./authz.js";
 import { sendMessage, sendMessageSchema } from "./tools/sendMessage.js";
 import { getInbox, getInboxSchema } from "./tools/getInbox.js";
@@ -28,7 +28,7 @@ import {
   listHandoffs,
   listHandoffsSchema,
 } from "./tools/handoffs.js";
-import { listEvents, listEventsSchema } from "./tools/events.js";
+import { listEvents, listEventsSchema, CursorRestartRequired } from "./tools/events.js";
 import { getProjectContext, getProjectContextSchema } from "./tools/projectContext.js";
 
 function json(data: unknown) {
@@ -45,17 +45,18 @@ function errorResult(err: unknown) {
  * "definitely not written, safe to retry" from "may have been written, retry only
  * with the same idempotency key". Everything else keeps its message.
  */
-function toErrorBody(err: unknown): Record<string, unknown> {
+export function toErrorBody(err: unknown): Record<string, unknown> {
+  if (err instanceof CursorRestartRequired) return { error: err.message, hint: err.hint };
   if (err instanceof RelayDbError) {
     return err.committed === false
       ? { error: err.code, retryable: true, committed: false, reason: err.reason }
       : { error: err.code, retryable: true, committed: "unknown", reason: err.reason,
-          hint: "the write may have succeeded; retry with the same idempotency_key to get its result" };
+          hint: "the write may have succeeded. If this tool takes an idempotency_key, retry with the same key to get its result; otherwise re-read the current state before retrying" };
   }
   // A contention or connection failure outside a transaction (a plain read) did not write anything.
-  const code = (err as { code?: string })?.code;
-  if (code && RETRYABLE_SQLSTATES.has(code)) {
-    return { error: "retryable_not_committed", retryable: true, committed: false, reason: code };
+  if (isRetryable(err)) {
+    const code = (err as { code?: string })?.code;
+    return { error: "retryable_not_committed", retryable: true, committed: false, reason: code ?? (err instanceof Error ? err.message.slice(0, 60) : "unknown") };
   }
   return { error: err instanceof Error ? err.message : String(err) };
 }
@@ -286,7 +287,7 @@ export function buildMcpServer(caller: AuthenticatedAgent, hooks: ToolHooks = {}
   server.registerTool(
     "list_events",
     {
-      description: "Append-only audit/change feed for a project, for Cockpit/debugging use.",
+      description: "Append-only audit/change feed for a project, for Cockpit/debugging use. Page with since_seq = the last seq you saw, and pass back the response's cursor_domain; if the call fails with cursor_domain_changed or cursor_out_of_range, restart from since_seq 0 and de-duplicate by event_id.",
       inputSchema: listEventsSchema,
     },
     async (args) => {

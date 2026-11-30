@@ -14,8 +14,13 @@
 -- own project still replays. Handoff keys stay per agent: restricted agents can't
 -- publish handoffs, so there is no restricted oracle there.
 
--- Excludes every event writer and reader until this commits, so the backfill and the
--- new trigger see one consistent table.
+-- Lock order matches the application's: a send writes messages first and events last
+-- ("insert events last", OPERATIONS.md). Taking messages first means a send already in
+-- flight finishes before this proceeds, instead of the two deadlocking (one aborted).
+-- Both locks are held until this commits.
+lock table messages in share row exclusive mode;
+-- Excludes every event writer and reader, so the backfill and the new trigger see one
+-- consistent table.
 lock table events in access exclusive mode;
 
 alter table events add column project_seq bigint;
@@ -39,6 +44,5 @@ begin
 end;
 $$;
 
-lock table messages in share row exclusive mode;
 alter table messages drop constraint messages_from_agent_id_idempotency_key_key;
 alter table messages add constraint messages_agent_project_idempotency_key unique (from_agent_id, project_id, idempotency_key);

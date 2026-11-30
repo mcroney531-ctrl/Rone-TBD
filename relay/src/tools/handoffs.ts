@@ -4,7 +4,7 @@ import { assertSameProjectSupersedes, filterRefs } from "../refs.js";
 import { checkIdempotency, hashPayload, resolveConflictingKey } from "../idempotency.js";
 import { ensureProject, recordEvent } from "../projects.js";
 import type { AuthenticatedAgent } from "../auth.js";
-import { missing, requireProject, requireUnrestricted } from "../authz.js";
+import { missing, requireProject, requireReadScope, requireUnrestricted } from "../authz.js";
 
 export const publishHandoffSchema = z.object({
   project_id: z.string().min(1),
@@ -100,6 +100,7 @@ export async function publishHandoff(
 }
 
 export async function getHandoff(caller: AuthenticatedAgent, input: z.infer<typeof getHandoffSchema>) {
+  requireReadScope(caller); // before any lookup
   // Metadata first: authorize before loading the handoff's content (review finding B3).
   const head = await pool.query(`select project_id from handoffs where handoff_id = $1`, [input.handoff_id]);
   if (head.rowCount === 0) {

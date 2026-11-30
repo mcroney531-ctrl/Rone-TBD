@@ -75,11 +75,13 @@ async function expectApplied(label: string, c: pg.Client, name: string, mustExce
   const next = r.status === 0 ? await nextEventSeq(c) : null;
   check(r.status === 0 && st.trigger && st.ledger && next !== null && next > mustExceed, `${label}: migration applies and the next event lands above every stored seq`, { status: r.status, next, mustExceed, err: r.stderr.slice(0, 120) });
 }
-async function expectRefused(label: string, c: pg.Client, name: string) {
+/** Refusal must come from the named precondition, not from any unrelated SQL or lock error. */
+async function expectRefused(label: string, c: pg.Client, name: string, reason: RegExp) {
   const r = migrate(name);
   const st = await state(c);
-  check(r.status !== 0 && !st.trigger && !st.ledger && st.defaultKept, `${label}: migration refuses and leaves nothing changed`, { status: r.status, ...st, err: r.stderr.slice(0, 120) });
+  check(r.status !== 0 && reason.test(r.stderr) && !st.trigger && !st.ledger && st.defaultKept, `${label}: migration refuses for that reason and leaves nothing changed`, { status: r.status, ...st, err: r.stderr.slice(0, 160) });
 }
+const NOT_ABOVE = /is not above stored max/;
 
 async function main() {
   const n = (s: string) => `m006_${s}_${process.pid}`;
@@ -90,7 +92,7 @@ async function main() {
   });
   await withDb(n("called_behind"), async (c) => {
     await seedEvents(c, [100]); await c.query(`select setval(pg_get_serial_sequence('events','seq'), 50, true)`);
-    await expectRefused("called sequence behind stored max (next 51 <= 100)", c, n("called_behind"));
+    await expectRefused("called sequence behind stored max (next 51 <= 100)", c, n("called_behind"), NOT_ABOVE);
   });
   await withDb(n("uncalled_safe"), async (c) => {
     await seedEvents(c, [100]); await c.query(`select setval(pg_get_serial_sequence('events','seq'), 101, false)`);
@@ -100,15 +102,27 @@ async function main() {
     await seedEvents(c, [100]);
     await c.query(`alter sequence ${"events_seq_seq"} start with 200`);
     await c.query(`select setval(pg_get_serial_sequence('events','seq'), 50, false)`);
-    await expectRefused("uncalled sequence, next value 50 below max 100, start 200 (reviewers: wrongly accepted before)", c, n("uncalled_unsafe"));
+    await expectRefused("uncalled sequence, next value 50 below max 100, start 200 (reviewers: wrongly accepted before)", c, n("uncalled_unsafe"), NOT_ABOVE);
   });
   await withDb(n("headroom"), async (c) => {
     await seedEvents(c, []); await c.query(`select setval(pg_get_serial_sequence('events','seq'), 9007199254740000, true)`);
-    await expectRefused("sequence near 2^53 (client cursors would lose precision)", c, n("headroom"));
+    await expectRefused("sequence near 2^53 (client cursors would lose precision)", c, n("headroom"), /too close to 2\^53/);
   });
   await withDb(n("cache"), async (c) => {
     await seedEvents(c, []); await c.query(`alter sequence events_seq_seq cache 5`);
-    await expectRefused("cached sequence", c, n("cache"));
+    await expectRefused("cached sequence", c, n("cache"), /cache is 5/);
+  });
+  await withDb(n("increment"), async (c) => {
+    await seedEvents(c, []); await c.query(`alter sequence events_seq_seq increment by 2`);
+    await expectRefused("sequence increment 2", c, n("increment"), /increment is 2/);
+  });
+  await withDb(n("cycle"), async (c) => {
+    await seedEvents(c, []); await c.query(`alter sequence events_seq_seq cycle`);
+    await expectRefused("cycling sequence", c, n("cycle"), /cycles/);
+  });
+  await withDb(n("maxvalue"), async (c) => {
+    await seedEvents(c, []); await c.query(`alter sequence events_seq_seq maxvalue 1000`);
+    await expectRefused("sequence max_value with too little headroom", c, n("maxvalue"), /too little headroom/);
   });
 
   // A2: a writer that started before the migration commits a higher explicit seq while the
@@ -122,16 +136,18 @@ async function main() {
     const bg = spawn(process.execPath, [join(work, "dist/scripts/migrate.js")], { env: { ...process.env, DATABASE_URL: dbUrl(n("concurrent")) } });
     let err = ""; bg.stderr.on("data", (d) => (err += d));
     const exited = new Promise<number>((resolve) => bg.on("exit", (code) => resolve(code ?? -1)));
+    // Pinned to the writer: some backend must be waiting on events *because of* that writer.
+    const writerPid = (await w.query("select pg_backend_pid() p")).rows[0].p;
     let blocked = false;
     for (let i = 0; i < 200 && !blocked; i++) {
-      blocked = ((await c.query(`select count(*)::int n from pg_locks where relation = 'events'::regclass and not granted`)).rows[0].n) > 0;
+      blocked = ((await c.query(`select count(*)::int n from pg_locks l where l.relation = 'events'::regclass and not l.granted and $1 = any(pg_blocking_pids(l.pid))`, [writerPid])).rows[0].n) > 0;
       if (!blocked) await new Promise((r) => setTimeout(r, 25));
     }
     await w.query("commit"); await w.end();
     const code = await exited;
     const st = await state(c);
     check(blocked, "concurrent writer: the migrator waits on the events lock before checking");
-    check(code !== 0 && !st.trigger && !st.ledger, "concurrent writer: after it commits seq 100, the migration sees it and refuses (reviewers: applied before, next event got 1)", { code, ...st, err: err.slice(0, 120) });
+    check(code !== 0 && NOT_ABOVE.test(err) && !st.trigger && !st.ledger, "concurrent writer: after it commits seq 100, the migration sees it and refuses (reviewers: applied before, next event got 1)", { code, ...st, err: err.slice(0, 120) });
   });
 
   rmSync(work, { recursive: true, force: true });

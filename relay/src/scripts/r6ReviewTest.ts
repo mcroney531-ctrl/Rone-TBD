@@ -4,7 +4,9 @@
  *
  *   RELAY_RACE_TEST=1 DATABASE_URL=postgres://.../throwaway node dist/scripts/r6ReviewTest.js
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import express from "express";
+import { adminRouter } from "../admin.js";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -81,13 +83,15 @@ async function main() {
       ["list_handoffs", { project_id: P }], ["send_message", { project_id: P, to_agent_id: A, body: { t: "x" }, idempotency_key: k() }],
       ["update_project_state", { project_id: P, expected_version: 99, patch: { phase: "x" } }],
       ["publish_handoff", { project_id: P, objective: "x", idempotency_key: k() }], ["resolve_thread", { thread_id: m1.thread_id }],
+      ["ack_message", { message_id: m1.message_id, state: "acknowledged" }], ["get_handoff", { handoff_id: "rv-no-such-handoff" }],
     ];
     for (const [label, scopes] of [["no scopes", [] as string[]], ["write-only", ["relay.write"]]] as const) {
       for (const [agent, scope] of [[A, "all"], [R, "restricted"]] as const) {
         const call = await mcp(who(agent, scope, [...scopes]));
         const results = await Promise.all(tools.map(async ([n, args]) => [n, await call(n, args)] as const));
-        const leaked = results.filter(([, res]) => res === "ok").map(([n]) => n);
-        check(leaked.length === 0, `B1 ${scope} caller with ${label}: every tool refused`, { leaked });
+        // Every tool must be refused for authorization, not fail for some other reason.
+        const wrong = results.filter(([, res]) => res !== "tool_not_permitted");
+        check(wrong.length === 0, `B1 ${scope} caller with ${label}: every tool (${tools.length}) refused with tool_not_permitted`, { wrong });
         check((await call("whoami", {})) === "ok", `B1 ${scope} caller with ${label}: whoami still answers`);
       }
     }
@@ -98,6 +102,8 @@ async function main() {
       check((await roA(n, args)) === "tool_not_permitted", `B1 unrestricted read-only: ${n} refused`);
     }
     check((await err(() => getProjectState(who(A, "all", []), { project_id: P }))) === "tool_not_permitted", "B1 direct call: get_project_state without read scope refused (not just at the gate)");
+    check((await err(() => getThread(who(A, "all", []), { thread_id: "never-existed-" + run }))) === "tool_not_permitted", "B1 direct call: get_thread without read scope refused before the unrestricted empty-thread answer");
+    check((await err(() => getMessage(who(A, "all", []), { message_id: m1.message_id }))) === "tool_not_permitted", "B1 direct call: get_message without read scope refused before any lookup");
     check((await err(() => getInbox(who(R, "restricted", ["relay.write"]), {}))) === "tool_not_permitted", "B1 direct call: project-less inbox with write-only scope refused");
     const pulled = await pool.query(`select state from message_receipts where message_id = $1 and agent_id = $2`, [m1.message_id, R]);
     check(pulled.rows[0]?.state === "pending", "B1 refused calls changed no receipts", pulled.rows[0]);
@@ -126,11 +132,12 @@ async function main() {
       const [ct, st] = InMemoryTransport.createLinkedPair();
       const server = buildMcpServer(r); await server.connect(st);
       const c = new Client({ name: "rv-wire", version: "1" }); await c.connect(ct);
-      const texts: string[] = [];
+      const texts: string[] = []; let errors = 0;
       for (const [n2, args] of [["send_message", { project_id: P, to_agent_id: A, body: { t: "w" }, idempotency_key: k() }], ["get_thread", { thread_id: m1.thread_id }], ["get_inbox", { project_id: P }], ["get_message", { message_id: m1.message_id }]] as const) {
-        const res: any = await c.callTool({ name: n2, arguments: args as any }); texts.push(res.content?.[0]?.text ?? "");
+        const res: any = await c.callTool({ name: n2, arguments: args as any }); texts.push(res.content?.[0]?.text ?? ""); if (res.isError) errors++;
       }
-      check(texts.every((t) => !/"seq"\s*:/.test(t)), "B2 restricted: no seq field in any message response on the wire", texts.map((t) => t.slice(0, 40)));
+      // Successful responses that carry messages, so "no seq" can't come from an error or empty body.
+      check(errors === 0 && texts.every((t) => /"message_id"/.test(t)) && texts.every((t) => !/"seq"\s*:/.test(t)), "B2 restricted: no seq field in any successful message response on the wire", { errors, texts: texts.map((t) => t.slice(0, 40)) });
     }
     check(typeof (await sendMessage(a, { project_id: P, to_agent_id: R, body: { t: "a" }, idempotency_key: k() })).seq === "number", "B2 unrestricted: message seq still returned");
     const ctx = await getProjectContext(r, { project_id: P });
@@ -143,8 +150,14 @@ async function main() {
     // Concurrent writers in the same project: a held lower writer must not be skipped.
     const w1 = new pg.Client({ connectionString: process.env.DATABASE_URL }); await w1.connect();
     await w1.query("begin"); await recordEvent(w1 as any, P, A, "held", {});
+    const w1Pid = (await w1.query("select pg_backend_pid() p")).rows[0].p;
     const w2 = withTransaction((c) => recordEvent(c, P, A, "second", {}));
-    await new Promise((res) => setTimeout(res, 300));
+    let w2Blocked = false;
+    for (let i = 0; i < 200 && !w2Blocked; i++) {
+      w2Blocked = (await pool.query(`select count(*)::int n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))`, [w1Pid])).rows[0].n > 0;
+      if (!w2Blocked) await new Promise((res) => setTimeout(res, 25));
+    }
+    check(w2Blocked, "B2 concurrent writers: the second writer is observed waiting on the first");
     const mid = (await listEvents(r, { project_id: P, since_seq: cur })).events;
     await w1.query("commit"); await w1.end(); await w2;
     const after = (await listEvents(r, { project_id: P, since_seq: cur })).events.map((e: any) => e.seq);
@@ -157,6 +170,19 @@ async function main() {
     await grant(R, P, "participate");
     const resumed = (await listEvents(r, { project_id: P, since_seq: cur })).events.map((e: any) => e.seq);
     check(resumed.length >= 1 && resumed[0] === cur + 1, "B2 access restored: cursor resumes with no gap", resumed);
+    // Scope change: the same agent's cursor switches domain. Never a silent skip.
+    {
+      const asAll = who(R, "all");
+      const g = await listEvents(asAll, { project_id: P });
+      const gCur = g.events[g.events.length - 1].seq;
+      const localMax = Number((await pool.query(`select max(project_seq) m from events where project_id = $1`, [P])).rows[0].m);
+      check(g.cursor_domain === "global" && (await listEvents(r, { project_id: P })).cursor_domain === "project", "B2 list_events states its cursor domain (global vs project)");
+      check((await err(() => listEvents(r, { project_id: P, since_seq: gCur, cursor_domain: "global" }))) === "cursor_domain_changed", "B2 all -> restricted with cursor_domain passed back: cursor_domain_changed, not a silent skip");
+      check(gCur > localMax && (await err(() => listEvents(r, { project_id: P, since_seq: gCur }))) === "cursor_out_of_range", "B2 all -> restricted, old global cursor without cursor_domain: cursor_out_of_range, not an empty page", { gCur, localMax });
+      check((await err(() => listEvents(asAll, { project_id: P, since_seq: 1, cursor_domain: "project" }))) === "cursor_domain_changed", "B2 restricted -> all with cursor_domain passed back: cursor_domain_changed");
+      const restart = (await listEvents(r, { project_id: P, since_seq: 0, limit: 500 })).events;
+      check(restart.length === localMax, "B2 restarting from 0 after a scope change returns every event", { got: restart.length, localMax });
+    }
     const dup = await pool.query(`select count(*)::int n from (select project_id, project_seq from events group by 1, 2 having count(*) > 1) d`).catch(() => ({ rows: [{ n: -1 }] }));
     check(dup.rows[0].n === 0, "B2 no duplicate project_seq anywhere", dup.rows[0]);
   }
@@ -264,6 +290,43 @@ async function main() {
     const st = await pool.query(`select a.scope, (select access from agent_project_access where agent_id = a.agent_id and project_id = $2) acc, (select count(*)::int from agent_credentials where agent_id = a.agent_id) c from agents a where agent_id = $1`, [`rv-cli3-${run}`, P]);
     check(good.status === 0 && st.rows[0]?.scope === "restricted" && st.rows[0]?.acc === "observe" && st.rows[0]?.c === 1, "B9 restricted agent created with its grant and one credential together", st.rows[0]);
     check((await err(() => listEvents({ agentId: R, displayName: R, kind: "other", credentialId: "x" } as unknown as AuthenticatedAgent, { project_id: Q }))) === "not_found", "B9 a caller object without scope is treated as restricted (fails closed)");
+
+    // Concurrent provisioning of one new identity with conflicting scopes (the reviewers' race).
+    // A holder creates the agent as scope=all and stays uncommitted; the restricted request
+    // starts, is observed waiting on the holder, then the holder commits. The restricted
+    // request must issue nothing.
+    process.env.ADMIN_SECRET = "rv-admin-" + run;
+    const app = express(); app.use(express.json()); app.use("/admin", adminRouter);
+    const srv = app.listen(0); const port = (srv.address() as any).port;
+    const race = async (path: "cli" | "admin") => {
+      const id = `rv-race-${path}-${run}`;
+      const holder = new pg.Client({ connectionString: process.env.DATABASE_URL }); await holder.connect();
+      await holder.query("begin");
+      await holder.query(`insert into agents (agent_id, display_name, kind, scope) values ($1, $1, 'gpt', 'all')`, [id]);
+      const holderPid = (await holder.query("select pg_backend_pid() p")).rows[0].p;
+      const attempt: Promise<{ ok: boolean; out: string }> = path === "cli"
+        ? new Promise((resolve) => {
+            const ch = spawn(process.execPath, [join(here, "createAgent.js"), id, "x", "gpt", "--scope", "restricted", "--grant", `${P}:observe`], { env: process.env });
+            let out = ""; ch.stdout.on("data", (d) => (out += d)); ch.stderr.on("data", (d) => (out += d));
+            ch.on("exit", (code) => resolve({ ok: code === 0, out }));
+          })
+        : fetch(`http://127.0.0.1:${port}/admin/agents`, { method: "POST", headers: { "content-type": "application/json", "x-admin-secret": process.env.ADMIN_SECRET! },
+            body: JSON.stringify({ agent_id: id, display_name: "x", kind: "gpt", scope: "restricted", grants: [{ project_id: P, access: "observe" }] }) })
+            .then(async (res) => ({ ok: res.ok, out: await res.text() }));
+      let waited = false;
+      for (let i = 0; i < 400 && !waited; i++) {
+        waited = (await pool.query(`select count(*)::int n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))`, [holderPid])).rows[0].n > 0;
+        if (!waited) await new Promise((res) => setTimeout(res, 25));
+      }
+      await holder.query("commit"); await holder.end();
+      const res = await attempt;
+      const st = await pool.query(`select a.scope, (select count(*)::int from agent_credentials where agent_id = a.agent_id) creds, (select count(*)::int from agent_project_access where agent_id = a.agent_id) grants from agents a where agent_id = $1`, [id]);
+      check(waited && !res.ok && /scope_mismatch/.test(res.out) && st.rows[0]?.scope === "all" && st.rows[0]?.creds === 0 && st.rows[0]?.grants === 0,
+        `B9 concurrent provisioning via ${path}: the restricted request waited, then refused and issued nothing (agent stays scope=all, no credential)`, { waited, ok: res.ok, out: res.out.slice(0, 120), ...st.rows[0] });
+    };
+    await race("cli");
+    await race("admin");
+    srv.close();
   }
 
   await pool.end();

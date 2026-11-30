@@ -10,16 +10,17 @@ Rules for anyone writing to `events`, including manual SQL:
 - **Insert events last.** After a transaction's first event insert, take no new row locks (`UPDATE`, `SELECT … FOR UPDATE`, `DELETE`, or inserts into tables with foreign keys to rows another session may lock). Otherwise the transaction can deadlock with another event writer. Postgres detects the deadlock and aborts one transaction, but it's still an error.
 - **Never set `seq` by hand, update it, or disable the trigger.** The column has no default, so with the trigger disabled an insert that omits `seq` fails with a not-null violation. **But an insert that supplies an explicit `seq` succeeds with the trigger disabled, and bypasses the ordering guarantee completely.** Nothing in the schema stops that. Treat any explicit `seq`, and `ALTER TABLE events DISABLE TRIGGER`, as breaking the cursor contract for every consumer.
 - **Don't change the sequence's `CACHE`** (it must stay 1), increment, or cycling, and don't move it backwards. Migration 006 refuses to apply if any of these are wrong. Nothing re-checks them afterwards.
+- **Write events under `READ COMMITTED`.** After 009 the trigger computes each project's next `project_seq` from the rows visible once it holds the lock. A writer with an older snapshot (`REPEATABLE READ` or `SERIALIZABLE` started before the lock) can miss the latest row and fail on the unique index. The relay always uses `READ COMMITTED`; scripts and maintenance jobs must too.
 - **Don't run sequence maintenance (`setval`, `ALTER SEQUENCE`) while 006 is being applied.** 006 locks `events` before checking, which excludes every event writer, but a table lock doesn't block operations on the sequence itself.
 
-Application backstops (`src/db.ts`): pool acquisition timeout 10 s, `lock_timeout` 10 s, `idle_in_transaction_session_timeout` 60 s (overridable with `RELAY_POOL_ACQUIRE_TIMEOUT_MS`, `RELAY_LOCK_TIMEOUT_MS`, `RELAY_IDLE_IN_TX_TIMEOUT_MS`; final values are set in the production-copy rehearsal). They turn hangs into errors. They aren't the correctness mechanism.
+Application backstops (`src/db.ts`): pool acquisition timeout 10 s, `lock_timeout` 10 s, `idle_in_transaction_session_timeout` 60 s (overridable with `RELAY_POOL_ACQUIRE_TIMEOUT_MS`, `RELAY_LOCK_TIMEOUT_MS`, `RELAY_IDLE_IN_TX_TIMEOUT_MS`; final values are set in the production-copy rehearsal). They turn hangs into errors. They aren't the correctness mechanism. A writer waiting on another writer's uncommitted duplicate idempotency key uses the same request `lock_timeout`; that is intended, since it is an ordinary request lock.
 
 **What callers see when a transaction fails on contention or the connection** (tool error bodies):
 
 | `error` | `committed` | Meaning | What a caller should do |
 |---|---|---|---|
-| `retryable_not_committed` | `false` | Lock timeout, deadlock, serialization failure, pool timeout, or connection lost *before* COMMIT. Nothing was written. | Retry. |
-| `outcome_unknown` | `"unknown"` | The connection failed while COMMIT was in flight. The write may or may not exist. | Retry **with the same idempotency key**, which replays the original if it committed. Never treat this as a failure. |
+| `retryable_not_committed` | `false` | Nothing was written. Lock timeout (`55P03`), deadlock, serialization failure, pool timeout, or the session or connection lost *before* COMMIT: server shutdown or termination (`57P0x`), idle-in-transaction or idle-session timeout (`25P03`, `57P05`), protocol or connection failure (`08xxx`), socket error (`ECONNRESET`, `EPIPE`, `ETIMEDOUT`, …). Also a connection already known dead when the work finished (COMMIT is never sent), and a COMMIT that Postgres answered with ROLLBACK (`commit_rolled_back`). `reason` names the cause. | Retry. |
+| `outcome_unknown` | `"unknown"` | The connection failed while COMMIT was in flight. The write may or may not exist. | `send_message` and `publish_handoff`: retry **with the same idempotency key**, which replays the original if it committed. Tools without a key (`ack_message`, `resolve_thread`, `update_project_state`): re-read the current state first. Repeating an ack or a resolution leaves the same final state but adds another event; `update_project_state` fails its version check if the first attempt committed. Never treat this as a failure. |
 
 The relay never retries a transaction itself. Other errors (`idempotency_conflict`, `not_found`, …) pass through unchanged.
 
@@ -33,6 +34,8 @@ The migrator has its own lock budgets, separate from request budgets:
 - no idle-in-transaction limit
 
 `lock_timeout` bounds lock *acquisition* only; once a lock is held, the statement runs to completion.
+
+If the connection is lost while a migration's COMMIT is in flight, the migrator exits with "outcome unknown" rather than claiming a rollback. The migration and its ledger row commit together, so check `schema_migrations` for that file from a new connection: if the row is there it committed, and a rerun skips it.
 
 **A recorded migration isn't a tested migration.** If a migration file changes after a database has applied it, that database keeps the old version, and re-running the migrator skips the file. Staging applied the reviewed 006 (`08f13d7`) before its preconditions were corrected. The corrected 006 is validated separately, on fresh databases and on a production-shaped upgrade (see the R4/R5 checklist).
 
@@ -71,9 +74,12 @@ The `get_message` pool-deadlock fix ships separately on `claude/relay-hotfix-get
      commit;
      ```
      A partial reversal, such as the trigger dropped but no default, leaves the table unwritable or unordered.
+     **Not applicable once R6's 009 is applied.** The same trigger then also fills the required `project_seq`, so this reversal leaves every event insert failing (`23502`, null `project_seq`). There is no tested reversal for a 009 database; application rollback is the supported path.
    - **Cursors across cutover.** 006 guarantees completeness only for events written after it is applied. Events written before it, under plain `nextval()`, may already have been skipped by a tailer that advanced past an uncommitted lower `seq`. 006 can't recover those. If a consumer needs completeness across cutover, re-read its projects from `since_seq = 0` once after deploy, or compare its cursor against `select seq from events where seq <= <cursor>` for gaps.
-8. **Quiet window.** 006 takes `ACCESS EXCLUSIVE` on `events` *first* and holds it until it commits. Every reader and writer of `events` waits during that time, which is milliseconds on a small table. Acquiring the lock is bounded by `MIGRATE_DDL_LOCK_TIMEOUT_MS`. If it times out, re-run it; nothing is left half-applied. Measure the hold time in the rehearsal.
-9. **After deploy:** `whoami` and a send/read round trip from one identity, plus a check of the Railway logs for lock-timeout errors.
+8. **Rollback limitation after R6's 009.** 009 makes message idempotency keys unique per (agent, project). This branch's replay lookup is agent-wide and takes the first matching row. So if the application is rolled back to this branch on a 009 database, and an agent has used one key in two projects, a retry with that key either replays its own project's message or gets `idempotency_conflict`, depending on which row the lookup returns. It never replays another project's message, because the payload hash covers the project. Nothing is corrupted.
+9. **Historical cursor data.** 006 guarantees order from cutover on. It does not repair existing data. In the production-copy rehearsal, before cutover, check `select seq, count(*) from events group by seq having count(*) > 1` and `select count(*) from events where seq is null`. Both must return nothing. If not, decide on a repair before deploying.
+10. **Quiet window.** 006 takes `ACCESS EXCLUSIVE` on `events` *first* and holds it until it commits. Every reader and writer of `events` waits during that time, which is milliseconds on a small table. Acquiring the lock is bounded by `MIGRATE_DDL_LOCK_TIMEOUT_MS`. If it times out, re-run it; nothing is left half-applied. Measure the hold time in the rehearsal.
+11. **After deploy:** `whoami` and a send/read round trip from one identity, plus a check of the Railway logs for lock-timeout errors.
 
 ## Pre-deploy checklist: R6 (`claude/relay-r6`)
 
@@ -82,7 +88,7 @@ R6 adds the project boundary for restricted agents (migration 007, `src/authz.ts
 1. **Owner approval** for the deploy itself, and **dual independent review** of R6 first: it is the primary authorization boundary. Deploying R6 changes nothing for existing identities: every current agent stays `scope = 'all'`, the column's default.
 2. **Rolling back past R6 removes the boundary.** Schema compatibility is not security: pre-R6 code runs fine on a 007 database, but it ignores `agents.scope` and `agent_project_access`, so every restricted agent becomes unrestricted the moment it serves traffic. Once any restricted credential exists (bearer token or OAuth grant), **disable those credentials before rolling back to code that doesn't enforce R6**: revoke the bearer credentials (`update agent_credentials set revoked_at = now() where agent_id in (select agent_id from agents where scope = 'restricted')`) and turn off OAuth (`OAUTH_ENABLED=false`, then revoke its grants). Re-enable them only after R6 enforcement is back.
 3. **007 is additive only:** one column with a default, one new table and an index. It doesn't rewrite `events`, but it does hold `ACCESS EXCLUSIVE` on `agents` while the column is added and its check validated (item 18). Previously deployed code ignores both, so a rollback of the application leaves a working pair. Working, not secure: see item 2. Verified on 2026-11-29: the pre-R6 server at `08f13d7` served the full R6 test run against a database migrated through 007.
-4. **Tests, on Postgres 18 (staging) before production:** `r6Test.ts` (63 checks), the three contract tests, `raceTest.ts` and `poolSaturationTest.ts`. Done on 2026-11-29; see "Staging validation" below.
+4. **Tests, on Postgres 18 (staging) before production:** `r6Test.ts` (63 checks), `r6ReviewTest.ts` (57), `migration009Test.ts` (10), the three contract tests, `raceTest.ts` and `poolSaturationTest.ts`. Done on 2026-11-29; see "Staging validation" below.
 5. **Access changes** go through `npm run set-project-access` with database access. There is no HTTP endpoint for it. Grants never create projects, and a change applies to the agent's next request, because access is checked on every call and never cached in a token or session.
 6. **Errors restricted agents see:** `not_found` for anything outside their projects, whether it exists or not; `tool_not_permitted` for tools their level doesn't allow; `recipient_not_permitted` when a message names a restricted recipient without participate access on that project, for any sender.
 7. **Historical delivery grants nothing.** A receipt created while an agent had access stays in the database after access is removed, but `get_inbox`, `get_message`, `get_thread` and `ack_message` stop showing or changing it. That's tested.
@@ -95,30 +101,35 @@ R6 adds the project boundary for restricted agents (migration 007, `src/authz.ts
     - `list_events` for a restricted caller pages by `project_seq`: per project, gap-free, assigned by the same commit-order trigger under the same lock. For that caller, `seq` and `since_seq` *mean* `project_seq`. The context watermark is also project-local.
     - Message responses (`send_message`, `get_thread`, `get_message`, `get_inbox`) carry no `seq` for restricted callers.
     - Unrestricted callers keep the global `seq` contract unchanged.
-11. **Message idempotency keys are per (agent, project) (B5).** Historical keys keep replaying in their own project after 009, and a key used in another project is free. Handoff keys stay per agent; restricted agents can't publish handoffs. `migration009Test.ts` checks this on pre-009 data.
+    - **Cursor domain.** Every `list_events` response says `cursor_domain: "global"` or `"project"`. Changing an agent's scope (`set-project-access restrict|unrestrict`) changes which one its cursors use, so every cursor it holds is invalid. Callers that pass `cursor_domain` back get `cursor_domain_changed` instead of a silently skipped page. A restricted cursor beyond the project's newest event gets `cursor_out_of_range`. In both cases, restart from `since_seq = 0` and de-duplicate by `event_id`. `set-project-access` prints this when it changes a scope. A caller that sends neither can still skip events after a scope change, so tell its operator.
+11. **Message idempotency keys are per (agent, project) (B5).** Historical keys keep replaying in their own project after 009, and a key used in another project is free. That applies to unrestricted agents too: reusing a key in a second project now creates a second message, where before 009 it answered `idempotency_conflict`. Handoff keys stay per agent; restricted agents can't publish handoffs. `migration009Test.ts` checks this on pre-009 data.
 12. **Structured references stay in their project (B4).**
     - `supersedes`, and `decision_ref` of type `handoff` or `message`, must point inside the same project, or the write fails.
     - Restricted readers get `null` for any such reference they can't see. That covers rows written before the rule existed, and event payloads.
-    - `project_state` references name a field of the thread's own project, so they're always local.
+    - `project_state` references name a field of the thread's own project, so they're always local. The field name is free text and isn't validated.
+    - `source_session_id` on handoffs points at `sessions`, which has no project. Nothing writes sessions today, so it is always null. If sessions are ever written, restricted readers will need it filtered too.
     - **Out of scope by design:** `external` references and all free text (bodies, context, notes). An unrestricted agent can always copy information into a project a restricted agent reads. That's a trust assumption about unrestricted authors, not something access checks can enforce.
-13. **Denials do equal work (B3).** Every by-ID read authorizes from one indexed metadata row before loading content. `r6ReviewTest.ts` compares a 151-message hidden thread with a missing ID. This removes the measured size-dependent signal; it isn't a constant-time guarantee.
+13. **Denials do equal work (B3).** Every by-ID read authorizes from one indexed metadata row before loading content. `r6ReviewTest.ts` compares a 151-message hidden thread with a missing ID. This removes the measured size-dependent signal; it isn't a constant-time guarantee. Known remaining differences, accepted: a forbidden existing ID costs one more indexed lookup (the access grant) than a missing one, and `get_inbox` reads a caller's historical receipts from revoked projects before filtering them out.
 14. **Residual, accepted (owner decision, 2026-11-29):** the global commit-order lock means heavy event writing in one project slightly delays event writes in others. Write timing reveals no content, identifiers or counts. No per-project locking redesign.
 15. **Provisioning is atomic (B9).**
     - `create-agent` requires `--scope all|restricted`. A restricted agent's scope, `--grant`s and first credential are written in one transaction, so no token exists before its restrictions do.
+    - The scope check uses the agent row the upsert itself returns and locks (`src/provision.ts`, shared by both entry points). Two concurrent provisionings of one new identity with different scopes: the second waits for the first, sees its scope, refuses with `scope_mismatch` and issues nothing. A separate read before the upsert could pass during the other's transaction and issue a credential for the wrong scope (review finding, reproduced and tested).
     - `POST /admin/agents`, which is disabled unless `ADMIN_SECRET` is set, has the same rules.
     - Any caller object without an explicit `scope: "all"` is treated as restricted.
 16. **Migration 009 locks.**
-    - It takes `ACCESS EXCLUSIVE` on `events` for the backfill and trigger replacement, then on `messages` to swap the unique constraint.
+    - It locks `messages` (`SHARE ROW EXCLUSIVE`) first, then `events` (`ACCESS EXCLUSIVE`), the same order a send takes them. A send already in flight finishes first instead of deadlocking with the migration. Staging's relay database applied the earlier version, which locked `events` first; that version is superseded and is validated only by its own runs.
+    - **Drain traffic before 009** in production anyway: it holds both locks through the backfill and index build.
     - Both are held until 009 commits, so every reader and writer of those tables waits. That's milliseconds on today's volume; measure it in the production-copy rehearsal.
     - `lock_timeout` bounds only acquisition, not the backfill.
 17. **Rollback after 009.**
     - 009 adds a column and changes the message key constraint. Production `196b2b3` runs on it: it checks keys before inserting, and the trigger fills `project_seq`.
     - The R4/R5 branch uses `ON CONFLICT DO NOTHING` without a target, so it also runs on it. A named target would be an error once the old constraint is gone, and would break sends.
-    - After a rollback, a key that exists in two projects makes older code answer `idempotency_conflict`, never a replay of the wrong message, because the payload hash covers the project.
+    - After a rollback, a key that exists in two projects makes older code either replay its own project's row or answer `idempotency_conflict`, depending on which row its unordered lookup returns. Never a replay of the wrong project's message, because the payload hash covers the project. Rehearse rollback on data with cross-project key reuse.
+    - Reversing 006 is not possible after 009 (R4/R5 item 7).
     - Rolling back past R6 still removes the boundary (item 2).
     - Verified 2026-11-29: on a database migrated through 009 by `4785e56`, both `29cdd94` (R4/R5) and `196b2b3` (production) pass acceptance, testNewTools, concurrency and pool saturation. Every event got a unique `project_seq` from the trigger. Before the fix, `708555b` failed its first send with "no unique or exclusion constraint matching the ON CONFLICT specification".
 18. **Rollback order when restricted credentials exist (B8):**
-    1. Freeze issuance: no new credentials or OAuth grants.
+    1. Freeze issuance: no new credentials or OAuth grants, and no scope changes.
     2. Revoke restricted bearer credentials, and OAuth grants plus `OAUTH_ENABLED=false`. Verify that none still authenticate.
     3. Drain in-flight requests.
     4. Only then let code without R6 enforcement serve traffic.
@@ -127,7 +138,7 @@ R6 adds the project boundary for restricted agents (migration 007, `src/authz.ts
 
 ## Staging validation (Postgres 18)
 
-Staging is the separate Railway project `agent-relay-staging`: its own Postgres 18.7, relay and domain, with no shared variables or data. `ops/staging-suite.sh` runs inside it as the `suite-runner` service, pinned to one commit. Each run creates a throwaway database on the staging server, migrates it from empty, starts the relay locally, generates in-memory test tokens (never logged), runs every suite present at that commit, then drops the database and exits. It refuses to run outside the staging project or against any host other than `postgres.railway.internal`.
+Staging is the separate Railway project `agent-relay-staging`: its own Postgres 18.7, relay and domain, with no shared variables or data. `ops/staging-suite.sh` runs inside it as the `suite-runner` service, pinned to one commit. Each run creates a throwaway database on the staging server, migrates it from empty, starts the relay locally, generates in-memory test tokens (never logged), runs every suite present at that commit, then drops the database and exits. It refuses to run outside the staging project or against any host other than `postgres.railway.internal`. Its exit status is non-zero if the migration or any suite fails, and the throwaway database is dropped however the run ends.
 
 | Date | Commit | Server | Migrations | acceptance | testNewTools | concurrency | raceTest | poolSaturation | r6Test |
 |---|---|---|---|---|---|---|---|---|---|

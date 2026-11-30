@@ -21,6 +21,9 @@ async function main() {
 
   if (op === "restrict" || op === "unrestrict") {
     await pool.query(`update agents set scope = $2 where agent_id = $1`, [agentId, op === "restrict" ? "restricted" : "all"]);
+    // list_events cursors are global for unrestricted callers and per-project for restricted
+    // ones, so a scope change invalidates every cursor this agent holds.
+    console.log(`note: ${agentId}'s list_events cursors changed meaning; its consumers must restart from since_seq 0 (de-duplicating by event_id). Callers that pass cursor_domain get cursor_domain_changed instead of a silent skip.`);
   } else if (op === "grant") {
     if (!projectId || (access !== "observe" && access !== "participate")) usage();
     const p = await pool.query(`select 1 from projects where project_id = $1`, [projectId]);

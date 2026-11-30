@@ -79,13 +79,19 @@ async function rawClient(): Promise<Client> {
  * that backend's pg_blocking_pids). Unrelated lock waiters elsewhere in the database
  * can't satisfy it, so a pass means the intended contender reached the conflict.
  */
-async function waitForBlockedBy(holderPid: number, timeoutMs = 10_000): Promise<boolean> {
+/**
+ * True once a backend is waiting on the named holder. With `waiterQuery`, that backend must
+ * also be running a statement matching it (e.g. the contender's duplicate insert), so a third
+ * writer waiting on the same holder for some other lock can't satisfy it.
+ */
+async function waitForBlockedBy(holderPid: number, timeoutMs = 10_000, waiterQuery?: string): Promise<boolean> {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
     const r = await pool.query(
       `select count(*)::int n from pg_stat_activity
-        where datname = current_database() and pid <> pg_backend_pid() and $1 = any(pg_blocking_pids(pid))`,
-      [holderPid]
+        where datname = current_database() and pid <> pg_backend_pid() and $1 = any(pg_blocking_pids(pid))
+          and ($2::text is null or query ilike $2)`,
+      [holderPid, waiterQuery ?? null]
     );
     if (r.rows[0].n >= 1) return true;
     await sleep(10);
@@ -145,7 +151,7 @@ async function r4HeldMessage(samePayload: boolean) {
   const key = `k-held-m-${samePayload}-${run}`;
   const held = await holdMessage({ project_id: project, to_agent_id: B, body: { text: "claim" }, idempotency_key: key }, `held-m-${samePayload}-${run}`);
   const contender = settle([sendMessage(caller(A), { project_id: project, to_agent_id: B, body: { text: samePayload ? "claim" : "other" }, idempotency_key: key })]);
-  const blocked = await waitForBlockedBy(held.pid);
+  const blocked = await waitForBlockedBy(held.pid, 10_000, "%insert into messages%");
   check(blocked, `${label}: contender observed blocked on the competitor (interleaving forced)`);
   await held.commit();
   const { values, errors } = await deadline(label, contender);
@@ -170,7 +176,7 @@ async function r4HeldHandoff(samePayload: boolean) {
   const key = `k-held-h-${samePayload}-${run}`;
   const held = await holdHandoff({ project_id: project, objective: "claim", idempotency_key: key }, `held-h-${samePayload}-${run}`);
   const contender = settle([publishHandoff(caller(A), { project_id: project, objective: samePayload ? "claim" : "other", idempotency_key: key })]);
-  const blocked = await waitForBlockedBy(held.pid);
+  const blocked = await waitForBlockedBy(held.pid, 10_000, "%insert into handoffs%");
   check(blocked, `${label}: contender observed blocked on the competitor (interleaving forced)`);
   await held.commit();
   const { values, errors } = await deadline(label, contender);
@@ -330,12 +336,13 @@ async function liveAbandonedWriter() {
   await stuck.query("begin");
   await stuck.query(`insert into events (project_id, actor_agent_id, kind) values ($1, $2, 'abandoned')`, [project, A]);
   const t0 = Date.now();
-  const r = await settle([deadline("abandoned writer", withTransaction((c) => recordEvent(c, project, A, "blocked", {})))]);
+  const caught = await deadline("abandoned writer", withTransaction((c) => recordEvent(c, project, A, "blocked", {})).then(() => null, (e) => e));
   const ms = Date.now() - t0;
   await stuck.query("rollback");
   await stuck.end();
-  const e = r.errors[0] as unknown;
-  check(r.errors.length === 1 && e === "retryable_not_committed" && ms < 15_000, "live: writer behind an abandoned event transaction fails with retryable_not_committed (lock timeout), not a hang", { ms, errors: r.errors });
+  const e = caught as { code?: string; committed?: unknown; reason?: string } | null;
+  check(e?.code === "retryable_not_committed" && e?.committed === false && e?.reason === "55P03" && ms < 15_000,
+    "live: writer behind an abandoned event transaction fails with retryable_not_committed, reason 55P03 (lock timeout), committed=false, not a hang", { ms, code: e?.code, reason: e?.reason, committed: e?.committed });
 }
 
 /** An unrelated lock waiter must not satisfy waitForBlockedBy (the reviewers' false-positive case). */
