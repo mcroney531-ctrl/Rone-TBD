@@ -255,7 +255,9 @@ async function oauthScopeChecks(ids: { m1: any; bp: any; hp: any }) {
   const rec0 = await receipt(ids.m1.message_id, R);
   check((await err(() => th.getThread(rRead, { thread_id: ids.m1.thread_id }))) === "ok", "oauth: read-only scope can read the allowed thread");
   check(JSON.stringify(await receipt(ids.m1.message_id, R)) === JSON.stringify(rec0), "oauth: read-only read does not mark the receipt pulled");
-  check((await err(() => th.getThread(rNone, { thread_id: ids.m1.thread_id }))) === "not_found", "oauth: no read scope -> not_found even on an allowed project");
+  // One scope policy (review B1): without read, every tool except whoami is tool_not_permitted,
+// over MCP (the gate) and on direct calls alike. This used to expect not_found here.
+  check((await err(() => th.getThread(rNone, { thread_id: ids.m1.thread_id }))) === "tool_not_permitted", "oauth: no read scope -> tool_not_permitted even on an allowed project");
 
   check((await err(() => ps.updateProjectState(aRead, { project_id: P, expected_version: 99, patch: { phase: "x" } }))) === "tool_not_permitted", "oauth: unrestricted agent with read-only scope cannot update state");
   check((await err(() => ho.publishHandoff(aRead, { project_id: P, objective: "x", idempotency_key: k() }))) === "tool_not_permitted", "oauth: unrestricted + read-only cannot publish a handoff");

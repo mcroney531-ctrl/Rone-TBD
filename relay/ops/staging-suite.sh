@@ -15,7 +15,16 @@ const v=await c.query("select current_setting(\x27server_version\x27) v, current
 console.log("SUITE target server_version="+v.rows[0].v+" admin_db="+v.rows[0].d+" server_addr="+v.rows[0].a);
 await c.query("create database "+process.argv[1]);console.log("SUITE created throwaway db "+process.argv[1]);await c.end()})().catch(e=>{console.log("SUITE ABORT "+e.message);process.exit(1)})' "$DB" || { exit 1; }
 export DATABASE_URL="$BASE/$DB"
-npm run migrate 2>&1 | sed 's/^/SUITE migrate: /'
+SERVER_PID=""
+# Always stop the relay and drop the throwaway database, however the run ends.
+cleanup() {
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null   # by PID: job specs like %1 do nothing in a non-interactive shell
+  node -e 'const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();await c.query("drop database if exists "+process.argv[1]+" with (force)");console.log("SUITE dropped "+process.argv[1]);await c.end()})().catch(e=>console.log("SUITE drop failed "+e.message))' "$DB"
+}
+trap cleanup EXIT
+set -o pipefail
+if ! npm run migrate 2>&1 | sed 's/^/SUITE migrate: /'; then echo "SUITE ABORT: migration failed"; echo "SUITE DONE commit=$SHA failed_suites=migrate"; exit 1; fi
+set +o pipefail
 PORT=3999 node dist/index.js > /tmp/server.log 2>&1 &
 SERVER_PID=$!
 sleep 3
@@ -37,12 +46,13 @@ for t in acceptanceTest testNewTools concurrencyTest raceTest poolSaturationTest
   grep '^FAIL' "/tmp/$t.log" | sed "s/^/SUITE $t /"
   [ $rc -ne 0 ] && TOTAL_FAIL=$((TOTAL_FAIL+1))
 done
-kill "$SERVER_PID" 2>/dev/null   # by PID: job specs like %1 do nothing in a non-interactive shell
+kill "$SERVER_PID" 2>/dev/null; SERVER_PID=""
 echo "SUITE server log errors: $(grep -ci 'error' /tmp/server.log)"
 echo "SUITE DONE commit=$SHA failed_suites=$TOTAL_FAIL"
-node -e 'const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();await c.query("drop database "+process.argv[1]+" with (force)");console.log("SUITE dropped "+process.argv[1]);await c.end()})()' "$DB"
 
-# Read-only: the staging relay database applied the reviewed 006 before its preconditions were corrected.
+# Read-only, staging only (a local run has no relay database to probe): the staging relay
+# database applied the reviewed 006 before its preconditions were corrected.
+if [ "${SUITE_LOCAL:-}" != "1" ]; then
 # Check its live state against the corrected preconditions instead of treating the ledger row as a test.
 node -e '
 const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();
@@ -56,4 +66,6 @@ const next = q.is_called ? Number(q.last_value) + Number(s.increment_by) : Numbe
 const ok = Number(s.increment_by)===1 && Number(s.cache_size)===1 && !s.cycle && next > Number(m.mx) && next < 9007199254740991 - 1e9 && t===1 && d===null && Number(m.nulls)===0 && Number(m.dups)===0;
 console.log("STAGING006 applied="+(l?l.applied_at.toISOString():"no")+" increment="+s.increment_by+" cache="+s.cache_size+" cycle="+s.cycle+" last_value="+q.last_value+" is_called="+q.is_called+" next="+next+" max_seq="+m.mx+" events="+m.n+" null_seq="+m.nulls+" dup_seq="+m.dups+" trigger_enabled="+(t===1)+" seq_default="+(d===null?"none":d)+" -> "+(ok?"SATISFIES corrected preconditions":"DOES NOT SATISFY"));
 await c.end()})().catch(e=>{console.log("STAGING006 probe error "+e.message);process.exit(0)})'
-exit 0
+fi
+# The exit status reports the suites, so automation can't read a failed run as a pass.
+[ "$TOTAL_FAIL" -eq 0 ] && exit 0 || exit 1

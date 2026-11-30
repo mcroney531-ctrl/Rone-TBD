@@ -2,6 +2,7 @@ import { Router } from "express";
 import { timingSafeEqual } from "node:crypto";
 import { generateToken, hashToken, type AuthenticatedAgent } from "./auth.js";
 import { pool, withTransaction } from "./db.js";
+import { provisionAgent } from "./provision.js";
 import { sendMessage } from "./tools/sendMessage.js";
 import { getInbox } from "./tools/getInbox.js";
 import { ackMessage } from "./tools/ackMessage.js";
@@ -49,25 +50,11 @@ adminRouter.post("/agents", async (req, res) => {
   const token = generateToken();
   try {
     // One transaction: a restricted agent's scope and grants exist before any token does.
-    await withTransaction(async (c) => {
-      const existing = await c.query(`select scope from agents where agent_id = $1`, [agent_id]);
-      if (existing.rowCount && existing.rows[0].scope !== scope) throw new Error("scope_mismatch_with_existing_agent");
-      await c.query(
-        `insert into agents (agent_id, display_name, kind, scope) values ($1, $2, $3, $4)
-         on conflict (agent_id) do update set display_name = excluded.display_name`,
-        [agent_id, display_name, kind, scope]
-      );
-      for (const g of grantList) {
-        const p = await c.query(`select 1 from projects where project_id = $1`, [g.project_id]);
-        if (!p.rowCount) throw new Error(`no_such_project:${g.project_id}`);
-        await c.query(
-          `insert into agent_project_access (agent_id, project_id, access, granted_by) values ($1, $2, $3, 'admin')
-           on conflict (agent_id, project_id) do update set access = excluded.access`,
-          [agent_id, g.project_id, g.access]
-        );
-      }
-      await c.query(`insert into agent_credentials (agent_id, token_hash, label) values ($1, $2, $3)`, [agent_id, hashToken(token), label ?? `${agent_id}-bootstrap`]);
-    });
+    await withTransaction((c) => provisionAgent(c, {
+      agentId: agent_id, displayName: display_name, kind, scope,
+      grants: grantList.map((g) => ({ projectId: g.project_id, access: g.access as "observe" | "participate" })),
+      tokenHash: hashToken(token), label: label ?? `${agent_id}-bootstrap`, grantedBy: "admin",
+    }));
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : "failed" });
     return;

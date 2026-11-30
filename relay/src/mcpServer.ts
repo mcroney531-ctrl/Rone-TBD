@@ -28,7 +28,7 @@ import {
   listHandoffs,
   listHandoffsSchema,
 } from "./tools/handoffs.js";
-import { listEvents, listEventsSchema } from "./tools/events.js";
+import { listEvents, listEventsSchema, CursorRestartRequired } from "./tools/events.js";
 import { getProjectContext, getProjectContextSchema } from "./tools/projectContext.js";
 
 function json(data: unknown) {
@@ -46,6 +46,7 @@ function errorResult(err: unknown) {
  * with the same idempotency key". Everything else keeps its message.
  */
 export function toErrorBody(err: unknown): Record<string, unknown> {
+  if (err instanceof CursorRestartRequired) return { error: err.message, hint: err.hint };
   if (err instanceof RelayDbError) {
     return err.committed === false
       ? { error: err.code, retryable: true, committed: false, reason: err.reason }
@@ -276,7 +277,7 @@ export function buildMcpServer(caller: AuthenticatedAgent): McpServer {
   server.registerTool(
     "list_events",
     {
-      description: "Append-only audit/change feed for a project, for Cockpit/debugging use.",
+      description: "Append-only audit/change feed for a project, for Cockpit/debugging use. Page with since_seq = the last seq you saw, and pass back the response's cursor_domain; if the call fails with cursor_domain_changed or cursor_out_of_range, restart from since_seq 0 and de-duplicate by event_id.",
       inputSchema: listEventsSchema,
     },
     async (args) => {
