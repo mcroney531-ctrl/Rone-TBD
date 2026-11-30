@@ -160,7 +160,9 @@ export async function withTransaction<T>(
       }
     }
     // fn's own error stands. pg's "not queryable" after a lost connection is replaced by
-    // the connection error that caused it.
+    // the connection error that caused it. pg's errors carry no provenance, so this is
+    // recognised by message text: an error fn creates itself with one of those exact
+    // messages, after the connection has failed, is also replaced. No caller does that.
     const first = connectionErrors.get(client);
     const primary = first && first !== err && isConsequentialClientError(err) ? first : err;
     if (lostDuringCommit) throw new RelayDbError("outcome_unknown", "unknown", reasonOf(primary), primary);
