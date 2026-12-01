@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { pool } from "../db.js";
+import { isConnectionError, pool } from "../db.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // dist/scripts -> ../../migrations (repo-root/relay/migrations)
@@ -79,10 +79,13 @@ async function main() {
         const msg = err instanceof Error ? err.message : String(err);
         // A lost connection while COMMIT was in flight: Postgres may have committed. The
         // migration and its ledger row commit together, so the ledger says which.
-        if (committing) {
+        if (committing && (broken || isConnectionError(err))) {
           throw new Error(`migration ${file}: connection lost while COMMIT was in flight; outcome unknown. ` +
             `Check schema_migrations for ${file} from a new connection: if the row is there it committed, and a rerun skips it. (${msg})`);
         }
+        // An error *response* to COMMIT (a deferred constraint, a serialization failure)
+        // means Postgres did not commit.
+        if (committing) throw new Error(`migration ${file}: COMMIT was rejected, so nothing was applied: ${msg}`);
         // Report the migration's own error even if the rollback itself fails (lost connection).
         let rolledBack = "was rolled back";
         try { await client.query("ROLLBACK"); } catch { rolledBack = "left uncommitted (connection lost; Postgres discards it)"; }

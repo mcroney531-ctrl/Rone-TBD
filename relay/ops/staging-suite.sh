@@ -18,8 +18,11 @@ export DATABASE_URL="$BASE/$DB"
 SERVER_PID=""
 # Always stop the relay and drop the throwaway database, however the run ends.
 cleanup() {
+  rc=$?
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null   # by PID: job specs like %1 do nothing in a non-interactive shell
-  node -e 'const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();await c.query("drop database if exists "+process.argv[1]+" with (force)");console.log("SUITE dropped "+process.argv[1]);await c.end()})().catch(e=>console.log("SUITE drop failed "+e.message))' "$DB"
+  # A database left behind is a failed run, even if every suite passed.
+  node -e 'const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();await c.query("drop database if exists "+process.argv[1]+" with (force)");console.log("SUITE dropped "+process.argv[1]);await c.end()})().catch(e=>{console.log("SUITE drop failed "+e.message);process.exit(1)})' "$DB" || rc=1
+  exit $rc
 }
 trap cleanup EXIT
 set -o pipefail

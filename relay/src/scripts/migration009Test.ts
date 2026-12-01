@@ -84,8 +84,10 @@ async function main() {
   const rows = (await pool.query(`select count(*)::int n from messages where from_agent_id = 'h-a' and idempotency_key = 'K9'`)).rows[0].n;
   const vals = rs.flatMap((x) => (x.status === "fulfilled" ? [x.value] : []));
   const ids = new Set(vals.map((v) => v.message_id));
-  check(rows === 1 && vals.length === 10 && ids.size === 1 && vals.filter((v) => v.replayed === false).length === 1,
-    "10 concurrent sends with one key after 009: one row, every call returns that message, exactly one not a replay", { rows, fulfilled: vals.length, ids: ids.size, fresh: vals.filter((v) => v.replayed === false).length });
+  const stored = (await pool.query(`select message_id from messages where from_agent_id = 'h-a' and idempotency_key = 'K9'`)).rows[0]?.message_id;
+  const fresh = vals.filter((v) => v.replayed === false).length, replays = vals.filter((v) => v.replayed === true).length;
+  check(rows === 1 && vals.length === 10 && ids.size === 1 && [...ids][0] === stored && fresh === 1 && replays === 9,
+    "10 concurrent sends with one key after 009: one row, every call returns that stored message, one fresh and nine replays", { rows, fulfilled: vals.length, ids: ids.size, matchesStored: [...ids][0] === stored, fresh, replays });
   await withTransaction((cl) => recordEvent(cl, "h-p", "h-a", "post", {}));
   const cur = (await listEvents(r, { project_id: "h-p", limit: 500 })).events.map((e: any) => e.seq);
   const total = Number((await pool.query(`select count(*) n from events where project_id = 'h-p'`)).rows[0].n);

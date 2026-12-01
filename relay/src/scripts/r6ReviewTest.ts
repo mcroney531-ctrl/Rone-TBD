@@ -103,7 +103,10 @@ async function main() {
     }
     check((await err(() => getProjectState(who(A, "all", []), { project_id: P }))) === "tool_not_permitted", "B1 direct call: get_project_state without read scope refused (not just at the gate)");
     check((await err(() => getThread(who(A, "all", []), { thread_id: "never-existed-" + run }))) === "tool_not_permitted", "B1 direct call: get_thread without read scope refused before the unrestricted empty-thread answer");
-    check((await err(() => getMessage(who(A, "all", []), { message_id: m1.message_id }))) === "tool_not_permitted", "B1 direct call: get_message without read scope refused before any lookup");
+    check((await err(() => getMessage(who(A, "all", []), { message_id: m1.message_id }))) === "tool_not_permitted", "B1 direct call: get_message without read scope refused");
+    // With an ID that doesn't exist, only a check made before the lookup can answer tool_not_permitted.
+    check((await err(() => getMessage(who(A, "all", []), { message_id: "never-existed-" + run }))) === "tool_not_permitted", "B1 direct call: get_message without read scope refused before any lookup (unknown ID)");
+    check((await err(() => getHandoff(who(A, "all", []), { handoff_id: "never-existed-" + run }))) === "tool_not_permitted", "B1 direct call: get_handoff without read scope refused before any lookup (unknown ID)");
     check((await err(() => getInbox(who(R, "restricted", ["relay.write"]), {}))) === "tool_not_permitted", "B1 direct call: project-less inbox with write-only scope refused");
     const pulled = await pool.query(`select state from message_receipts where message_id = $1 and agent_id = $2`, [m1.message_id, R]);
     check(pulled.rows[0]?.state === "pending", "B1 refused calls changed no receipts", pulled.rows[0]);
