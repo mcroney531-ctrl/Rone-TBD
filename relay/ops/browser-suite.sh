@@ -13,7 +13,13 @@ const v=await c.query("select current_setting($1) v",["server_version"]);console
 await c.query("create database "+process.argv[1]);console.log("BSUITE created throwaway db "+process.argv[1]);await c.end()})().catch(e=>{console.log("BSUITE ABORT "+e.message);process.exit(1)})' "$DB" || exit 1
 export DATABASE_URL="${PG_ADMIN_URL%/*}/$DB"
 # Always drop the throwaway database, however the run ends.
-trap 'node -e '"'"'const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();await c.query("drop database if exists "+process.argv[1]+" with (force)");console.log("BSUITE dropped "+process.argv[1]);await c.end()})().catch(e=>console.log("BSUITE drop failed "+e.message))'"'"' "$DB"' EXIT
+# A database left behind is a failed run, even if the suite passed.
+cleanup() {
+  rc=$?
+  node -e 'const pg=require("pg");(async()=>{const c=new pg.Client(process.env.PG_ADMIN_URL);await c.connect();await c.query("drop database if exists "+process.argv[1]+" with (force)");console.log("BSUITE dropped "+process.argv[1]);await c.end()})().catch(e=>{console.log("BSUITE drop failed "+e.message);process.exit(1)})' "$DB" || rc=1
+  exit $rc
+}
+trap cleanup EXIT
 npm run migrate > /tmp/migrate.log 2>&1 || { sed 's/^/BSUITE migrate: /' /tmp/migrate.log; echo "BSUITE ABORT: migration failed"; echo "BSUITE DONE commit=$SHA exit=migrate"; exit 1; }
 grep -E "applying|complete" /tmp/migrate.log | sed 's/^/BSUITE migrate: /'
 RELAY_OAUTH_TEST=1 timeout 400 node test/oauthTest.mjs > /tmp/oauth.log 2>&1; rc=$?

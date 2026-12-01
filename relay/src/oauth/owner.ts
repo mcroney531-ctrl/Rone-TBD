@@ -19,7 +19,7 @@ import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db.js";
 import { audit } from "./audit.js";
 import { CHALLENGE_TTL_S, OWNER_SESSION_TTL_S, SCOPE_READ, SCOPE_WRITE, type OAuthConfig } from "./config.js";
-import { ISSUANCE_LOCK, issueAuthorizationCode, newSecret, revokeAllIssued, revokeGrant, sha256 } from "./provider.js";
+import { isAllowedRedirect, ISSUANCE_LOCK, issueAuthorizationCode, newSecret, revokeAllIssued, revokeGrant, sha256 } from "./provider.js";
 import { ownerPage, OWNER_JS } from "./pages.js";
 
 const COOKIE = "relay_owner";
@@ -167,6 +167,10 @@ export function ownerRouter(cfg: OAuthConfig): Router {
     const response = req.body?.response;
     const challenge = clientChallenge(response);
     const result = await withTransaction(async (c) => {
+      // Issuance lock first, before any passkey or code row: recovery revokes everything that
+      // approval issues, so it must take locks in the same order approval does (issuance
+      // lock, then passkey rows), or the two deadlock. It also serializes concurrent recoveries.
+      await c.query(ISSUANCE_LOCK);
       await consumeChallenge(c, challenge, "register", sha256(code));
       const claimed = await c.query(
         `update owner_enrollment_codes set used_at = now() where code_hash = $1 and used_at is null and expires_at > now() returning purpose`,
@@ -180,7 +184,7 @@ export function ownerRouter(cfg: OAuthConfig): Router {
       if (!v.verified) throw new OwnerError(400, "registration_verification_failed");
       const cred = v.registrationInfo.credential;
       let revoked = 0;
-      let issued = { grants: 0, codes: 0, pending: 0 };
+      let issued: { grants: number; grant_ids: string[]; codes: number; pending: number } = { grants: 0, grant_ids: [], codes: 0, pending: 0 };
       if (purpose === "recover") {
         // Recovery assumes the old passkeys may be compromised: everything they could have
         // approved goes too (connections, unexchanged codes, pending requests), as do other
@@ -198,7 +202,7 @@ export function ownerRouter(cfg: OAuthConfig): Router {
     });
     await audit(result.purpose === "recover" ? "owner.passkey_recovered" : "owner.passkey_enrolled", "owner",
       { credential_id_prefix: result.credentialId.slice(0, 8), label, previous_passkeys_revoked: result.revoked,
-        ...(result.purpose === "recover" ? { grants_revoked: result.issued.grants, codes_revoked: result.issued.codes, pending_revoked: result.issued.pending } : {}) });
+        ...(result.purpose === "recover" ? { grants_revoked: result.issued.grants, grant_ids: result.issued.grant_ids, codes_revoked: result.issued.codes, pending_revoked: result.issued.pending } : {}) });
     res.json({ ok: true, purpose: result.purpose });
   }));
 
@@ -314,6 +318,8 @@ export function ownerRouter(cfg: OAuthConfig): Router {
       );
       if (claimed.rowCount === 0) throw new OwnerError(404, "request_not_found_or_expired");
       const p = claimed.rows[0];
+      // The redirect policy may have been tightened since the request was parked.
+      if (!isAllowedRedirect(cfg, p.redirect_uri)) throw new OwnerError(400, "redirect_not_allowed");
       const scopes = levelScopes(level, p.scopes);
       const credentialId = await verifyAssertion(c, response, challenge);
       const code = await issueAuthorizationCode(c, {
@@ -374,10 +380,14 @@ export function ownerRouter(cfg: OAuthConfig): Router {
 
   r.post("/api/passkeys/:id/revoke", wrap(async (req, res) => {
     await requireSession(req);
-    const k = await pool.query(`update owner_passkeys set revoked_at = now() where credential_id = $1 and revoked_at is null returning label`, [String(req.params.id)]);
     // Sessions aren't tied to a key, so removing any passkey ends every owner session,
-    // including any opened with the removed key. Sign in again with a remaining one.
-    if (k.rowCount) await pool.query(`update owner_sessions set revoked_at = now() where revoked_at is null`);
+    // including any opened with the removed key, in the same transaction. Sign in again
+    // with a remaining one.
+    const k = await withTransaction(async (c) => {
+      const r = await c.query(`update owner_passkeys set revoked_at = now() where credential_id = $1 and revoked_at is null returning label`, [String(req.params.id)]);
+      if (r.rowCount) await c.query(`update owner_sessions set revoked_at = now() where revoked_at is null`);
+      return r;
+    });
     if (k.rowCount) await audit("owner.passkey_revoked", "owner", { credential_id_prefix: String(req.params.id).slice(0, 8), label: k.rows[0].label });
     res.json({ revoked: Boolean(k.rowCount) });
   }));

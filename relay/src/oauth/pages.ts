@@ -124,13 +124,14 @@ if (page === "home") {
       ' · ' + esc(g.refresh_count) + ' refreshes' + (g.revoked_at ? ' · <b>revoked</b> (' + esc(g.revoked_reason) + ')' : '') + '</div>' +
       (g.sessions.length ? '<div class="mut">Recent conversations: ' + g.sessions.map((s) => '<code>' + esc(s.fingerprint.slice(0, 8)) + '</code>×' + esc(s.calls)).join(", ") + '</div>' : '') +
       (g.revoked_at ? '' : '<button class="danger" data-revoke="' + esc(g.grant_id) + '">Revoke</button>') + '</div>').join("") : '<p class="mut">No connections.</p>') +
-      (live.length > 1 ? '<button class="danger" id="all">Revoke all</button>' : '') +
+      // Always offered: besides live connections, it voids approved-but-unexchanged codes and pending requests.
+      '<button class="danger" id="all">Revoke all' + (live.length ? ' (' + live.length + ' live)' : '') + '</button>' +
       '<h2>Passkeys</h2>' + d.passkeys.map((k) => '<div class="card">' + esc(k.label) + ' <span class="mut">' + esc(k.credential_id) + ' · added ' + esc(new Date(k.created_at).toLocaleDateString()) +
       '</span><br><button class="danger" data-key="' + esc(k.id) + '">Remove</button></div>').join("") +
       '<p class="mut">Add a passkey or recover access with the enrollment CLI. <a href="/owner/enroll">Enroll</a></p><button id="out">Sign out</button>';
     app.querySelectorAll("[data-revoke]").forEach((b) => b.onclick = run(async () => { if (confirm("Revoke this connection? The client will need your passkey to reconnect.")) { await api("/api/grants/" + b.dataset.revoke + "/revoke", {}); load(); } }));
     app.querySelectorAll("[data-key]").forEach((b) => b.onclick = run(async () => { if (confirm("Remove this passkey?")) { await api("/api/passkeys/" + encodeURIComponent(b.dataset.key) + "/revoke", {}); load(); } }));
-    const all = document.getElementById("all"); if (all) all.onclick = run(async () => { if (confirm("Revoke every connection?")) { await api("/api/grants/revoke-all", {}); load(); } });
+    const all = document.getElementById("all"); if (all) all.onclick = run(async () => { if (confirm("Revoke every connection, approved code and pending request?")) { await api("/api/grants/revoke-all", {}); load(); } });
     document.getElementById("out").onclick = run(async () => { await api("/logout", {}); login(); });
   };
   run(load)();

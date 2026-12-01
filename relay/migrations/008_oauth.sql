@@ -119,7 +119,8 @@ create table owner_sessions (
   revoked_at    timestamptz
 );
 
--- Single-use WebAuthn challenges, each bound to one purpose and subject.
+-- Single-use WebAuthn challenges, each bound to one purpose and subject. The
+-- application stores only each challenge's SHA-256 here, never the challenge itself.
 create table webauthn_challenges (
   challenge   text primary key,
   purpose     text not null check (purpose in ('register', 'login', 'consent')),

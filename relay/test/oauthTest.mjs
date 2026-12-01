@@ -91,9 +91,17 @@ async function tool(accessToken, name, args, headers) {
   const r = await mcpRaw(accessToken, "tools/call", { name, arguments: args }, headers);
   if (r.status !== 200) return { http: r.status, www: r.www, error: r.body?.error };
   const res = r.body?.result;
-  if (!res || !Array.isArray(res.content)) return { http: 200, error: "no_mcp_result" }; // never count a malformed 200 as success
+  if (!res || !Array.isArray(res.content) || !res.content.length) return { http: 200, error: "no_mcp_result" }; // never count a malformed or empty 200 as success
   const parsed = JSON.parse(res.content[0]?.text ?? "{}");
   return res?.isError ? { http: 200, error: parsed.error } : { http: 200, ok: true, data: parsed };
+}
+// True once some backend is waiting for an advisory lock (the issuance lock, in these tests).
+async function waitForLockWaiter() {
+  for (let i = 0; i < 200; i++) {
+    if ((await db.query(`select count(*)::int n from pg_locks where locktype = 'advisory' and not granted`)).rows[0].n > 0) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
 }
 const pkce = () => { const verifier = keep(randomBytes(32).toString("base64url")); return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") }; };
 
@@ -181,6 +189,17 @@ async function main() {
   check((await register({ client_name: "x", redirect_uris: ["https://evil.example/cb"], token_endpoint_auth_method: "none" })).status === 400, "DCR: redirect to a non-allowlisted host refused (400)");
   check((await register({ client_name: "x", redirect_uris: ["http://evil.example/cb"], token_endpoint_auth_method: "none" })).status === 400, "DCR: plain-http non-loopback redirect refused (400)");
   check((await register({ client_name: "x", redirect_uris: [CB], token_endpoint_auth_method: "client_secret_basic" })).status === 400, "DCR: confidential client refused (400)");
+  {
+    // Production configures an exact list (OAUTH_REDIRECT_URIS). The transport rule still applies to every entry.
+    const { isAllowedRedirect } = await import(path.join(ROOT, "dist/oauth/provider.js"));
+    const exact = { redirectUris: ["https://chatgpt.com/connector_platform_oauth_redirect", "http://evil.example/cb", "http://localhost:9/cb"], redirectHosts: ["chatgpt.com"], allowLoopbackRedirects: false };
+    check(isAllowedRedirect(exact, "https://chatgpt.com/connector_platform_oauth_redirect") === true, "exact list: a listed https URI is accepted");
+    check(isAllowedRedirect(exact, "https://chatgpt.com/other") === false, "exact list: another path on an allowed host is refused");
+    check(isAllowedRedirect(exact, "http://evil.example/cb") === false, "exact list: a plain-http URI is refused even when listed");
+    check(isAllowedRedirect(exact, "http://localhost:9/cb") === false, "exact list: a listed loopback URI is refused unless loopback is allowed");
+    check(isAllowedRedirect({ ...exact, allowLoopbackRedirects: true }, "http://localhost:9/cb") === true && isAllowedRedirect({ ...exact, allowLoopbackRedirects: true }, "http://localhost:9/other") === false,
+      "exact list with loopback allowed: only the listed loopback URI is accepted");
+  }
 
   // ---------- browser ----------
   await new Promise((r) => callbackServer.listen(PORT + 100, r));
@@ -467,7 +486,7 @@ async function main() {
     const t = await login(client);
     const rs = await Promise.all(Array.from({ length: 5 }, () => token({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: client.client_id })));
     const winners = rs.filter((r) => r.status === 200);
-    const winnerAlive = winners.length ? (await tool(winners[0].access_token, "whoami", {})).http === 200 : false;
+    const winnerAlive = winners.length ? (await tool(winners[0].access_token, "whoami", {})).ok === true : false;
     concurrentOutcome = { winners: winners.length, statuses: rs.map((r) => r.status), winner_token_usable_after: winnerAlive };
     check(winners.length === 1, "5 concurrent refreshes with one token: exactly one rotation succeeds", concurrentOutcome);
     check(!winnerAlive, "strict policy: concurrent duplicates count as reuse and end the grant (recorded for the policy decision)", concurrentOutcome);
@@ -483,7 +502,7 @@ async function main() {
         fetch(`${BASE}/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ token: t.refresh_token, client_id: client.client_id }) }),
       ]);
       const candidates = [t.access_token, ref.access_token].filter(Boolean);
-      for (const c of candidates) if ((await tool(c, "whoami", {})).http === 200) leaks++;
+      for (const c of candidates) if ((await tool(c, "whoami", {})).ok) leaks++;
       if (ref.refresh_token && (await token({ grant_type: "refresh_token", refresh_token: ref.refresh_token, client_id: client.client_id })).status === 200) leaks++;
     }
     check(leaks === 0, "10 refresh-vs-revoke races: no usable token survives", { leaks });
@@ -499,6 +518,21 @@ async function main() {
     const r = (await db.query(`select revoked_reason from oauth_grants where grant_id = $1`, [g])).rows[0];
     check(r.revoked_reason === "idle_expired", "idle grant is revoked and marked idle_expired", r);
   }
+  {
+    // A grant that goes idle and is never presented again: completion can't revive it, and cleanup revokes it.
+    const t = await login(client);
+    const g = (await db.query(`select grant_id from oauth_grants order by created_at desc limit 1`)).rows[0].grant_id;
+    await db.query(`update oauth_grants set created_at = now() - interval '31 days', last_used_at = now() - interval '31 days' where grant_id = $1`, [g]);
+    const { touchGrant, purgeExpired } = await import(path.join(ROOT, "dist/oauth/provider.js"));
+    const before = (await db.query(`select last_used_at from oauth_grants where grant_id = $1`, [g])).rows[0].last_used_at;
+    await touchGrant(g);
+    const after = (await db.query(`select last_used_at from oauth_grants where grant_id = $1`, [g])).rows[0].last_used_at;
+    check(after.getTime() === before.getTime(), "touchGrant on an idle grant leaves it idle (a call finishing late can't revive it)");
+    await purgeExpired();
+    const r = (await db.query(`select revoked_reason, (select count(*)::int from oauth_refresh_tokens where grant_id = $1 and status = 'active') active_refresh, (select count(*)::int from oauth_access_tokens where grant_id = $1) access from oauth_grants where grant_id = $1`, [g])).rows[0];
+    check(r.revoked_reason === "idle_expired" && r.active_refresh === 0 && r.access === 0, "cleanup revokes a grant that went idle without being presented again, and its tokens", r);
+    check((await tool(t.access_token, "whoami", {})).http === 401, "the idle grant's access token stays refused after cleanup");
+  }
 
   // ---------- owner page: session, revoke, revoke all ----------
   const ownerNoSession = await fetch(`${BASE}/owner/api/grants`, { headers: { "x-relay-owner": "1" } });
@@ -510,7 +544,7 @@ async function main() {
   check(noHeader === 403, "owner write without the same-origin header refused (CSRF guard)", noHeader);
   const live = await login(client);
   const liveGrant = (await db.query(`select grant_id from oauth_grants order by created_at desc limit 1`)).rows[0].grant_id;
-  check((await tool(live.access_token, "whoami", {})).http === 200, "fresh authorization after earlier revocations works (passkey required each time)");
+  check((await tool(live.access_token, "whoami", {})).ok === true, "fresh authorization after earlier revocations works (passkey required each time)");
   await page.goto(`${BASE}/owner/`);
   const rv = await page.evaluate(async (id) => (await fetch(`/owner/api/grants/${id}/revoke`, { method: "POST", headers: { "x-relay-owner": "1" } })).json(), liveGrant);
   const afterRevoke = await tool(live.access_token, "whoami", {});
@@ -526,6 +560,59 @@ async function main() {
   const denyNoHeader = await fetch(`${BASE}/owner/consent/deny`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ request: "x" }) });
   const logoutNoHeader = await fetch(`${BASE}/owner/logout`, { method: "POST" });
   check(denyNoHeader.status === 403 && logoutNoHeader.status === 403, "deny and logout need the same-origin header too", [denyNoHeader.status, logoutNoHeader.status]);
+  {
+    // The redirect policy is checked again at approval, not only when the request was parked.
+    const { challenge } = pkce();
+    await page.goto(`${BASE}/authorize?` + form({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", scope: "relay.read", state: "policy" }));
+    const req = keep(new URL(page.url()).searchParams.get("request"));
+    await db.query(`update oauth_pending_requests set redirect_uri = 'http://evil.example/cb' where request_hash = $1`, [sha(req)]);
+    await page.waitForSelector("#ok"); await page.check("input[value=observe]");
+    const [resp] = await Promise.all([page.waitForResponse((r) => r.url().endsWith("/owner/consent/approve")), page.click("#ok")]);
+    const body = await resp.json().catch(() => ({}));
+    const evil = (await db.query(`select count(*)::int n from oauth_codes where redirect_uri = 'http://evil.example/cb'`)).rows[0].n;
+    check(resp.status() === 400 && body.error === "redirect_not_allowed" && evil === 0, "approval re-checks the pending request's redirect against the current policy; no code issued", { status: resp.status(), body, evil });
+  }
+  {
+    // remove-client: one transaction under the issuance lock.
+    const { ISSUANCE_LOCK } = await import(path.join(ROOT, "dist/oauth/provider.js"));
+    const rc = await register({ client_name: "removable", redirect_uris: [CB], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
+    const t = await login(rc);
+    const gid = (await db.query(`select grant_id from oauth_grants where client_id = $1 and revoked_at is null`, [rc.client_id])).rows[0].grant_id;
+    await authorize(rc); // an approved code, not exchanged
+    const { challenge } = pkce();
+    await page.goto(`${BASE}/authorize?` + form({ response_type: "code", client_id: rc.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", scope: "relay.read", state: "parked" }));
+    keep(new URL(page.url()).searchParams.get("request")); // a pending request, never approved
+    const holds = async () => (await db.query(
+      `select (select count(*)::int from oauth_clients where client_id = $1) clients,
+              (select count(*)::int from oauth_grants where client_id = $1 and revoked_at is null) live,
+              (select count(*)::int from oauth_grants where client_id = $1) grants,
+              (select count(*)::int from oauth_codes where client_id = $1) codes,
+              (select count(*)::int from oauth_pending_requests where client_id = $1) pending`, [rc.client_id])).rows[0];
+    const start = await holds();
+    check(start.clients === 1 && start.live === 1 && start.codes >= 2 && start.pending >= 1, "remove-client setup: a client with a live grant, an unexchanged code and a pending request", start);
+    // Atomicity: a failure at the last step leaves everything as it was, grant still live.
+    await db.query(`create or replace function oauth_test_block_delete() returns trigger language plpgsql as $f$ begin raise exception 'blocked by test'; end $f$`);
+    await db.query(`create trigger oauth_test_block before delete on oauth_clients for each row when (old.client_name = 'removable') execute function oauth_test_block_delete()`);
+    const failed = await cli(["dist/scripts/oauthGrants.js", "remove-client", rc.client_id]);
+    await db.query(`drop trigger oauth_test_block on oauth_clients`); await db.query(`drop function oauth_test_block_delete()`);
+    const afterFail = await holds();
+    check(failed.code !== 0 && JSON.stringify(afterFail) === JSON.stringify(start) && (await tool(t.access_token, "whoami", {})).ok === true,
+      "remove-client failing at its last step changes nothing: the grant stays live (one transaction)", { code: failed.code, afterFail });
+    // Serialization: while the issuance lock is held elsewhere, remove-client waits and changes nothing.
+    const holder = await db.connect();
+    await holder.query("begin"); await holder.query(ISSUANCE_LOCK);
+    const pending = cli(["dist/scripts/oauthGrants.js", "remove-client", rc.client_id]);
+    const waited = await waitForLockWaiter();
+    const midway = await holds();
+    await holder.query("commit"); holder.release();
+    check(waited && JSON.stringify(midway) === JSON.stringify(start), "remove-client waits for the issuance lock and changes nothing until it has it", { waited, midway });
+    const done = await pending;
+    const end = await holds();
+    check(done.code === 0 && end.clients === 0 && end.grants === 0 && end.codes === 0 && end.pending === 0, "remove-client removes the client, its grants, unexchanged codes and pending requests together", { code: done.code, end });
+    check((await tool(t.access_token, "whoami", {})).http === 401, "the removed client's access token is refused");
+    const a = (await db.query(`select payload as detail from audit_log where kind = 'oauth.client_removed' order by audit_id desc limit 1`)).rows[0]?.detail;
+    check(a?.client_id === rc.client_id && Array.isArray(a?.grant_ids) && a.grant_ids.includes(gid), "remove-client is audited with the grant IDs it revoked", a);
+  }
   const ch = await db.query(`select challenge from webauthn_challenges`);
   check(ch.rowCount > 0 && ch.rows.every((r) => /^[0-9a-f]{64}$/.test(r.challenge)), "WebAuthn challenges are stored only as SHA-256 hashes", { n: ch.rowCount });
   {
@@ -537,17 +624,57 @@ async function main() {
 
   // ---------- recovery: a new passkey, every old one revoked ----------
   {
+    // Sign in again (removing the spare passkey above ended every session), then leave
+    // something of every kind for recovery to clear.
+    await page.goto(`${BASE}/owner/`);
+    await page.click("#in");
+    await page.waitForSelector("text=Connections", { timeout: 10000 }).catch(() => {});
+    const liveGrant = await login(client);
+    const liveGid = (await db.query(`select grant_id from oauth_grants where revoked_at is null order by created_at desc limit 1`)).rows[0].grant_id;
+    const unexchanged = await authorize(client);
+    const { challenge } = pkce();
+    await page.goto(`${BASE}/authorize?` + form({ response_type: "code", client_id: client.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", scope: "relay.read", state: "parked" }));
+    const parked = keep(new URL(page.url()).searchParams.get("request"));
+    const spare = await mint("enroll");
+    const seeded = (await db.query(`select (select count(*)::int from owner_sessions where revoked_at is null and expires_at > now()) sessions`)).rows[0];
+    check(seeded.sessions >= 1 && (await tool(liveGrant.access_token, "whoami", {})).ok === true, "recovery setup: an owner session, a live grant, an unexchanged code, a pending request and a spare enrollment code", seeded);
+
     const rc = await mint("recover");
     await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
     const fresh = await newAuthenticator();
     await page.goto(`${BASE}/owner/enroll`);
-    await page.fill("#code", rc); await page.fill("#label", "recovered"); await page.click("#go");
-    await page.waitForFunction(() => /enrolled/i.test(document.getElementById("msg").textContent), null, { timeout: 10000 }).catch(() => {});
-    check(/previous passkeys were revoked/.test(await page.textContent("#msg")), "recovery enrolls a new passkey and revokes the old ones");
+    await page.fill("#code", rc); await page.fill("#label", "recovered");
+    // Lock order: hold the issuance lock as an approval would, start recovery, then take a
+    // passkey row lock as that approval's assertion check would. Recovery must be waiting for
+    // the issuance lock without holding any passkey row, so the row lock is granted at once.
+    const { ISSUANCE_LOCK } = await import(path.join(ROOT, "dist/oauth/provider.js"));
+    const holder = await db.connect();
+    await holder.query("begin"); await holder.query(ISSUANCE_LOCK);
+    await page.click("#go");
+    const waited = await waitForLockWaiter();
+    let rowLock = "ok";
+    try { await holder.query(`set local lock_timeout = '5s'`); await holder.query(`select credential_id from owner_passkeys where revoked_at is null for update`); }
+    catch (e) { rowLock = e.message; }
+    await holder.query(rowLock === "ok" ? "commit" : "rollback").catch(() => {}); holder.release();
+    await page.waitForFunction(() => /enrolled|fail|invalid/i.test(document.getElementById("msg").textContent), null, { timeout: 15000 }).catch(() => {});
+    const recovered = /previous passkeys were revoked/.test(await page.textContent("#msg"));
+    // Both must hold: if recovery locked a passkey row first, Postgres breaks the deadlock by
+    // aborting one side, so either the row lock or the recovery fails.
+    check(waited && rowLock === "ok" && recovered, "recovery waiting behind an in-flight approval's lock order completes, and so does the approval (no deadlock)", { waited, rowLock, recovered });
+    check(recovered, "recovery enrolls a new passkey and revokes the old ones");
     const left = await db.query(`select count(*)::int n from owner_passkeys where revoked_at is null`);
     check(left.rows[0].n === 1, "exactly one active passkey after recovery", left.rows[0]);
     const sess = await db.query(`select count(*)::int n from owner_sessions where revoked_at is null and expires_at > now()`);
-    check(sess.rows[0].n === 0, "recovery ends every owner session", sess.rows[0]);
+    check(sess.rows[0].n === 0, "recovery ends every owner session (one was live)", sess.rows[0]);
+    check((await tool(liveGrant.access_token, "whoami", {})).http === 401, "recovery revokes live grants");
+    const late = await token({ grant_type: "authorization_code", code: unexchanged.code, code_verifier: unexchanged.verifier, client_id: client.client_id, redirect_uri: CB, resource: RESOURCE });
+    check(late.status === 400 && late.error === "invalid_grant", "recovery voids approved codes not yet exchanged", { status: late.status });
+    const park = (await db.query(`select consumed_at from oauth_pending_requests where request_hash = $1`, [sha(parked)])).rows[0];
+    check(park?.consumed_at != null, "recovery voids pending consent requests");
+    const sp = (await db.query(`select used_at from owner_enrollment_codes where code_hash = $1`, [sha(spare)])).rows[0];
+    check(sp?.used_at != null, "recovery voids other outstanding enrollment codes");
+    const a = (await db.query(`select payload as detail from audit_log where kind = 'owner.passkey_recovered' order by audit_id desc limit 1`)).rows[0]?.detail;
+    check(Array.isArray(a?.grant_ids) && a.grant_ids.includes(liveGid), "recovery is audited with the grant IDs it revoked", a);
     authenticatorId = fresh;
     check((await login(client)).status === 200, "consent works with the recovered passkey");
   }
@@ -561,6 +688,14 @@ async function main() {
     const { purgeExpired } = await import(path.join(ROOT, "dist/oauth/provider.js"));
     await purgeExpired();
     check((await db.query(`select 1 from oauth_clients where client_id = $1`, [old])).rowCount === 0, "a client whose grants were revoked long ago is reclaimed, freeing its slot");
+    // A used code still pointing at a grant old enough to delete: unlinked and deleted in one statement.
+    const og = (await db.query(`insert into oauth_grants (agent_id, client_id, scopes, resource, created_at, revoked_at, revoked_reason) values ($1, $2, '{relay.read}', $3, now() - interval '60 days', now() - interval '31 days', 'test') returning grant_id`, [GPT, client.client_id, RESOURCE])).rows[0].grant_id;
+    const ocode = "old-code-" + run;
+    await db.query(`insert into oauth_codes (code_hash, client_id, agent_id, scopes, redirect_uri, code_challenge, resource, expires_at, used_at, grant_id) values ($1, $2, $3, '{relay.read}', $4, 'x', $5, now() - interval '31 days', now() - interval '31 days', $6)`, [ocode, client.client_id, GPT, CB, RESOURCE, og]);
+    let purgeErr = null; try { await purgeExpired(); } catch (e) { purgeErr = e.message; }
+    const oc = (await db.query(`select grant_id from oauth_codes where code_hash = $1`, [ocode])).rows[0];
+    check(purgeErr === null && (await db.query(`select 1 from oauth_grants where grant_id = $1`, [og])).rowCount === 0 && oc && oc.grant_id === null,
+      "cleanup unlinks codes from, and deletes, grants revoked over 30 days ago in one statement", { purgeErr, code: oc });
     const n = (await db.query(`select count(*)::int n from oauth_clients`)).rows[0].n;
     for (let i = n; i < 49; i++) await db.query(`insert into oauth_clients (client_id, client_name, redirect_uris, metadata) values ($1, 'filler', '[]', '{}')`, [`filler-${i}-${run}`]);
     const race = await Promise.all(Array.from({ length: 6 }, (_, i) => register({ client_name: "race-" + i, redirect_uris: [CB], token_endpoint_auth_method: "none" })));
@@ -572,13 +707,13 @@ async function main() {
 
   // ---------- audit ----------
   const kinds = new Set((await db.query(`select distinct kind from audit_log`)).rows.map((r) => r.kind));
-  for (const kind of ["oauth.client_registered", "oauth.consent_approved", "oauth.grant_created", "oauth.grant_revoked", "oauth.refresh_reuse_detected", "owner.passkey_enrolled", "owner.passkey_recovered", "owner.login", "owner.code_minted"]) {
+  for (const kind of ["oauth.client_registered", "oauth.consent_approved", "oauth.grant_created", "oauth.grant_revoked", "oauth.refresh_reuse_detected", "owner.passkey_enrolled", "owner.passkey_recovered", "owner.login", "owner.code_minted", "oauth.client_removed", "oauth.idle_grants_revoked"]) {
     check(kinds.has(kind), `audit: ${kind} recorded`);
   }
 
   // ---------- flag off ----------
   const survivor = await login(client);
-  check((await tool(survivor.access_token, "whoami", {})).http === 200, "a live grant works just before the flag is turned off");
+  check((await tool(survivor.access_token, "whoami", {})).ok === true, "a live grant works just before the flag is turned off");
   check(!serverLog.includes("staging fault"), "fault injection is inert outside RELAY_ENVIRONMENT=staging, even when armed");
   srv.child.kill();
   await srv.done;

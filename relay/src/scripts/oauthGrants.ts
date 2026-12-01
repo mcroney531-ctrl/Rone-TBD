@@ -1,5 +1,5 @@
 import { pool } from "../db.js";
-import { revokeAllIssued, revokeGrant } from "../oauth/provider.js";
+import { removeClient, revokeAllIssued, revokeGrant } from "../oauth/provider.js";
 
 /**
  * CLI fallback for the owner page. Needs DATABASE_URL.
@@ -15,12 +15,8 @@ async function main() {
     const out = await revokeAllIssued("cli_revoked_all", "cli");
     console.log(`revoked ${out.grants} grant(s), ${out.codes} unexchanged code(s), ${out.pending} pending request(s)`);
   } else if (op === "remove-client" && id) {
-    const g = await pool.query(`select grant_id from oauth_grants where client_id = $1 and revoked_at is null`, [id]);
-    for (const r of g.rows) await revokeGrant(r.grant_id, "client_removed", "cli");
-    await pool.query(`update oauth_codes set grant_id = null where grant_id in (select grant_id from oauth_grants where client_id = $1)`, [id]);
-    await pool.query(`delete from oauth_grants where client_id = $1`, [id]);
-    const d = await pool.query(`delete from oauth_clients where client_id = $1`, [id]);
-    console.log(d.rowCount ? `removed client ${id} (its history stays in audit_log)` : `no such client: ${id}`);
+    const out = await removeClient(id, "cli");
+    console.log(out.removed ? `removed client ${id}, ${out.grant_ids.length} live grant(s) revoked (its history stays in audit_log)` : `no such client: ${id}`);
   } else if (op !== "list") { console.error("usage: oauth-grants list|revoke <grant_id>|revoke-all|remove-client <client_id>"); process.exit(1); }
   const g = await pool.query(
     `select g.grant_id, g.agent_id, c.client_name, g.scopes, g.created_at, g.last_used_at, g.refresh_count, g.revoked_at, g.revoked_reason

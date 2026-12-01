@@ -58,11 +58,14 @@ export function isAllowedRedirect(cfg: OAuthConfig, raw: string): boolean {
   let u: URL;
   try { u = new URL(raw); } catch { return false; }
   if (u.username || u.password || u.hash) return false;
+  // The transport rule applies first, to every URI, including ones on the exact list:
+  // https, or http on loopback only when loopback is explicitly allowed (tests).
+  const loopback = cfg.allowLoopbackRedirects && u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1");
+  if (u.protocol !== "https:" && !loopback) return false;
   // With an exact list configured (production), only those callback URIs are accepted.
   if (cfg.redirectUris.length) return cfg.redirectUris.includes(u.href);
-  if (u.protocol === "https:" && cfg.redirectHosts.includes(u.hostname.toLowerCase()) && !u.port) return true;
-  if (cfg.allowLoopbackRedirects && u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1")) return true;
-  return false;
+  if (loopback) return true;
+  return cfg.redirectHosts.includes(u.hostname.toLowerCase()) && !u.port;
 }
 
 function sameResource(cfg: OAuthConfig, r: URL | string | undefined): boolean {
@@ -313,7 +316,7 @@ async function issueTokens(c: import("pg").PoolClient, grantId: string, scopes: 
  * request. An approval or exchange in flight either finishes first (and is revoked here) or
  * starts after (and sees nothing to use). Pass a client to run inside a larger transaction.
  */
-export async function revokeAllIssued(reason: string, actor: string, within?: import("pg").PoolClient): Promise<{ grants: number; codes: number; pending: number }> {
+export async function revokeAllIssued(reason: string, actor: string, within?: import("pg").PoolClient): Promise<{ grants: number; grant_ids: string[]; codes: number; pending: number }> {
   const work = async (c: import("pg").PoolClient) => {
     await c.query(ISSUANCE_LOCK);
     const g = await c.query(`update oauth_grants set revoked_at = now(), revoked_reason = $1 where revoked_at is null returning grant_id`, [reason]);
@@ -324,10 +327,35 @@ export async function revokeAllIssued(reason: string, actor: string, within?: im
     }
     const codes = await c.query(`update oauth_codes set used_at = now() where used_at is null`);
     const pending = await c.query(`update oauth_pending_requests set consumed_at = now() where consumed_at is null`);
-    return { grants: ids.length, codes: codes.rowCount ?? 0, pending: pending.rowCount ?? 0 };
+    return { grants: ids.length, grant_ids: ids, codes: codes.rowCount ?? 0, pending: pending.rowCount ?? 0 };
   };
   const out = within ? await work(within) : await withTransaction(work);
   if (!within) await audit("oauth.revoked_all", actor, { reason, ...out });
+  return out;
+}
+
+/**
+ * Removes a client and everything it holds, in one transaction under the issuance lock:
+ * its grants (revoked, then deleted with their tokens), its unexchanged codes and its
+ * pending requests (deleted with it). An approval or exchange for this client in flight
+ * either finishes first and is removed here, or starts after and finds no client.
+ */
+export async function removeClient(clientId: string, actor: string): Promise<{ removed: boolean; grant_ids: string[] }> {
+  const out = await withTransaction(async (c) => {
+    await c.query(ISSUANCE_LOCK);
+    const g = await c.query(
+      `update oauth_grants set revoked_at = now(), revoked_reason = 'client_removed' where client_id = $1 and revoked_at is null returning grant_id`,
+      [clientId]
+    );
+    const ids = g.rows.map((r) => r.grant_id as string);
+    await c.query(`update oauth_codes set grant_id = null where grant_id in (select grant_id from oauth_grants where client_id = $1)`, [clientId]);
+    // Tokens and session fingerprints go with the grants (on delete cascade); codes and
+    // pending requests go with the client.
+    await c.query(`delete from oauth_grants where client_id = $1`, [clientId]);
+    const d = await c.query(`delete from oauth_clients where client_id = $1`, [clientId]);
+    return { removed: (d.rowCount ?? 0) > 0, grant_ids: ids };
+  });
+  if (out.removed) await audit("oauth.client_removed", actor, { client_id: clientId, grants_revoked: out.grant_ids.length, grant_ids: out.grant_ids });
   return out;
 }
 
@@ -385,6 +413,20 @@ export async function recordSessionFingerprint(cfg: OAuthConfig, grantId: string
  * detection for the grant's whole lifetime); they go only with the grant.
  */
 export async function purgeExpired(): Promise<void> {
+  // Idle grants are revoked here too, not only when next presented, so a client that
+  // simply stops calling still ages out below and frees its registration slot.
+  const idle = await withTransaction(async (c) => {
+    const g = await c.query(
+      `update oauth_grants g set revoked_at = now(), revoked_reason = 'idle_expired' where g.revoked_at is null and ${IDLE_SQL} returning grant_id`
+    );
+    const ids = g.rows.map((r) => r.grant_id as string);
+    if (ids.length) {
+      await c.query(`update oauth_refresh_tokens set status = 'revoked' where grant_id = any($1) and status = 'active'`, [ids]);
+      await c.query(`delete from oauth_access_tokens where grant_id = any($1)`, [ids]);
+    }
+    return ids;
+  });
+  if (idle.length) await audit("oauth.idle_grants_revoked", "system", { grants: idle.length, grant_ids: idle });
   await pool.query(`delete from oauth_codes where expires_at < now() - interval '1 hour' and (grant_id is null or used_at is null)`);
   await pool.query(`delete from oauth_pending_requests where expires_at < now() - interval '1 hour'`);
   await pool.query(`delete from oauth_access_tokens where expires_at < now()`);
@@ -397,9 +439,13 @@ export async function purgeExpired(): Promise<void> {
       where t.grant_id = g.grant_id and g.revoked_at is not null and g.revoked_at < now() - interval '7 days'`
   );
   // Revoked grants themselves go after 30 days (their history stays in audit_log), so the
-  // clients that held them can be reclaimed below. Codes keep no reference to them.
-  await pool.query(`update oauth_codes set grant_id = null where grant_id in (select grant_id from oauth_grants where revoked_at < now() - interval '30 days')`);
-  await pool.query(`delete from oauth_grants where revoked_at < now() - interval '30 days'`);
+  // clients that held them can be reclaimed below. One statement, one cutoff: the codes
+  // unlinked are exactly those pointing at the grants deleted.
+  await pool.query(
+    `with doomed as (select grant_id from oauth_grants where revoked_at < now() - interval '30 days' for update),
+          unlinked as (update oauth_codes set grant_id = null where grant_id in (select grant_id from doomed))
+     delete from oauth_grants where grant_id in (select grant_id from doomed)`
+  );
   // Clients with no grant left, unused for 30 days (or registered and never used for 1 day).
   await pool.query(
     `delete from oauth_clients c
