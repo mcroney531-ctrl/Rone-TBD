@@ -229,10 +229,26 @@ async function child(name: string) {
       await terminate(pid);
       await waitGone(pid);
       await waitClientError(c);
+      // Spy: record whether withTransaction tries to send COMMIT on the dead connection.
+      const realQuery = c.query.bind(c);
+      (c as any).query = (q: any, ...rest: any[]) => { if (q === "COMMIT") out.commitSent = true; return realQuery(q, ...rest); };
       return "returned normally";
     }));
     out.rows = await admin(async (c) => (await c.query("select count(*)::int n from hf_dead")).rows[0].n);
     await admin(async (c) => c.query("drop table hf_dead"));
+  } else if (name === "checkout-rejected") {
+    // The pool can't open a connection at all (server refusing): the caller gets
+    // retryable_not_committed naming the real cause, not "pool_acquire_timeout", and fn never runs.
+    const refused = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), { code: "ECONNREFUSED" });
+    (pool as any).connect = () => Promise.reject(refused);
+    await capture(() => withTransaction(async () => { calls++; }));
+    delete (pool as any).connect;
+  } else if (name === "coded-app-error-not-connection") {
+    // A coded, non-connection error whose text mentions "not queryable" is not a lost connection.
+    await capture(() => withTransaction(async () => {
+      calls++;
+      throw Object.assign(new Error('new row violates check constraint "not queryable"'), { code: "23514" });
+    }));
   } else if (name === "commit-rolled-back") {
     // fn swallows an SQL error, so Postgres answers COMMIT with ROLLBACK: nothing was written.
     await admin(async (c) => { await c.query("drop table if exists hf_rb"); await c.query("create table hf_rb (id int)"); });
@@ -355,8 +371,14 @@ function parent() {
   check(healthy(sr) && notCommitted(sr) && sr.res.causeCode === "ECONNRESET" && sr.res.reason === "ECONNRESET",
     "socket reset (ECONNRESET): retryable_not_committed with reason ECONNRESET, nothing written", sr);
   const dbc = run("dead-before-commit");
-  check(healthy(dbc) && notCommitted(dbc) && dbc.res.causeCode === "57P01",
+  check(healthy(dbc) && notCommitted(dbc) && dbc.res.causeCode === "57P01" && dbc.res.commitSent !== true,
     "connection known dead before COMMIT: retryable_not_committed, not outcome_unknown; nothing written", dbc);
+  const cr = run("checkout-rejected");
+  check(cr.status === 0 && cr.res?.code === "retryable_not_committed" && cr.res?.committed === false && cr.res?.reason === "ECONNREFUSED" && cr.res?.calls === 0,
+    "checkout fails (connection refused): retryable_not_committed naming ECONNREFUSED, not pool_acquire_timeout; fn never ran", cr);
+  const ce = run("coded-app-error-not-connection");
+  check(healthy(ce) && ce.res.code === "23514" && ce.res.committed === undefined && ce.res.body?.error !== "retryable_not_committed",
+    "a coded constraint error mentioning 'not queryable' passes through unchanged (not classified as a lost connection)", ce);
   const crb = run("commit-rolled-back");
   check(healthy(crb) && notCommitted(crb) && crb.res.reason === "commit_rolled_back",
     "COMMIT answered with ROLLBACK (fn swallowed an SQL error): retryable_not_committed, nothing written", crb);

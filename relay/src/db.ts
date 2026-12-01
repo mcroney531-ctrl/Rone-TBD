@@ -78,15 +78,18 @@ const CONTENTION_SQLSTATES = new Set(["55P03", "57014", "40P01", "40001"]);
  * idle-in-transaction timeout, protocol failure. Postgres reports these as a FATAL error
  * *response* before the socket closes and pg emits 'error', so they can't wait for the event.
  */
-const CONNECTION_SQLSTATES = new Set(["57P01", "57P02", "57P03", "57P05", "25P03", "08000", "08001", "08003", "08004", "08006", "08P01"]);
+const CONNECTION_SQLSTATES = new Set(["57P01", "57P02", "57P03", "57P04", "57P05", "25P03", "08000", "08001", "08003", "08004", "08006", "08007", "08P01"]);
 /** Node socket failures, which pg passes through with the system error code. */
 const TRANSPORT_CODES = new Set(["ECONNRESET", "EPIPE", "ETIMEDOUT", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ECONNABORTED"]);
 /** Everything a caller can treat as "retryable": contention or a lost connection. */
 export const RETRYABLE_SQLSTATES = new Set([...CONTENTION_SQLSTATES, ...CONNECTION_SQLSTATES]);
 
-function isConnectionError(err: unknown): boolean {
+export function isConnectionError(err: unknown): boolean {
   const code = (err as { code?: string })?.code;
-  if (code && (CONNECTION_SQLSTATES.has(code) || TRANSPORT_CODES.has(code))) return true;
+  // A coded error is classified by its code alone: a constraint or data error whose text
+  // happens to mention "not queryable" is not a lost connection.
+  if (code) return CONNECTION_SQLSTATES.has(code) || TRANSPORT_CODES.has(code);
+  // pg's own errors for an already-lost connection carry no code; recognise them by message.
   const msg = err instanceof Error ? err.message : "";
   return /Connection terminated|not queryable|ECONNRESET|EPIPE|socket hang up/i.test(msg);
 }
