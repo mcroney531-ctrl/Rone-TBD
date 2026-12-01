@@ -104,9 +104,24 @@ async function main() {
     check((await err(() => getProjectState(who(A, "all", []), { project_id: P }))) === "tool_not_permitted", "B1 direct call: get_project_state without read scope refused (not just at the gate)");
     check((await err(() => getThread(who(A, "all", []), { thread_id: "never-existed-" + run }))) === "tool_not_permitted", "B1 direct call: get_thread without read scope refused before the unrestricted empty-thread answer");
     check((await err(() => getMessage(who(A, "all", []), { message_id: m1.message_id }))) === "tool_not_permitted", "B1 direct call: get_message without read scope refused");
-    // With an ID that doesn't exist, only a check made before the lookup can answer tool_not_permitted.
-    check((await err(() => getMessage(who(A, "all", []), { message_id: "never-existed-" + run }))) === "tool_not_permitted", "B1 direct call: get_message without read scope refused before any lookup (unknown ID)");
-    check((await err(() => getHandoff(who(A, "all", []), { handoff_id: "never-existed-" + run }))) === "tool_not_permitted", "B1 direct call: get_handoff without read scope refused before any lookup (unknown ID)");
+    // Refused before any lookup: the handlers use this same pool, so count every query and
+    // checkout made during the refused calls. There must be none.
+    const noQueries = async (fn: () => Promise<unknown>) => {
+      let n = 0;
+      const q = pool.query, c = pool.connect;
+      (pool as any).query = (...args: any[]) => { n++; return (q as any).apply(pool, args); };
+      (pool as any).connect = (...args: any[]) => { n++; return (c as any).apply(pool, args); };
+      try { return { error: await err(fn), queries: n }; } finally { (pool as any).query = q; (pool as any).connect = c; }
+    };
+    for (const [label, fn] of [
+      ["get_message (existing ID)", () => getMessage(who(A, "all", []), { message_id: m1.message_id })],
+      ["get_message (unknown ID)", () => getMessage(who(A, "all", []), { message_id: "never-existed-" + run })],
+      ["get_handoff (unknown ID)", () => getHandoff(who(A, "all", []), { handoff_id: "never-existed-" + run })],
+      ["get_thread (unknown ID)", () => getThread(who(A, "all", []), { thread_id: "never-existed-" + run })],
+    ] as Array<[string, () => Promise<unknown>]>) {
+      const r = await noQueries(fn);
+      check(r.error === "tool_not_permitted" && r.queries === 0, `B1 direct call: ${label} without read scope refused with zero database queries`, r);
+    }
     check((await err(() => getInbox(who(R, "restricted", ["relay.write"]), {}))) === "tool_not_permitted", "B1 direct call: project-less inbox with write-only scope refused");
     const pulled = await pool.query(`select state from message_receipts where message_id = $1 and agent_id = $2`, [m1.message_id, R]);
     check(pulled.rows[0]?.state === "pending", "B1 refused calls changed no receipts", pulled.rows[0]);
