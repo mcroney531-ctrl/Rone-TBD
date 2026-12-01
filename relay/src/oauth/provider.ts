@@ -411,11 +411,17 @@ export async function recordSessionFingerprint(cfg: OAuthConfig, grantId: string
 /**
  * Bounded growth. Rotated refresh-token hashes stay while their grant is live (reuse
  * detection for the grant's whole lifetime); they go only with the grant.
+ *
+ * One transaction under the issuance lock, taken first, like every other path that
+ * revokes or deletes grants, codes or clients (revoke-all, recovery, remove-client).
+ * Without it, cleanup and remove-client lock grant and code rows in opposite orders and
+ * can deadlock (round-4 review).
  */
 export async function purgeExpired(): Promise<void> {
-  // Idle grants are revoked here too, not only when next presented, so a client that
-  // simply stops calling still ages out below and frees its registration slot.
   const idle = await withTransaction(async (c) => {
+    await c.query(ISSUANCE_LOCK);
+    // Idle grants are revoked here too, not only when next presented, so a client that
+    // simply stops calling still ages out below and frees its registration slot.
     const g = await c.query(
       `update oauth_grants g set revoked_at = now(), revoked_reason = 'idle_expired' where g.revoked_at is null and ${IDLE_SQL} returning grant_id`
     );
@@ -424,33 +430,33 @@ export async function purgeExpired(): Promise<void> {
       await c.query(`update oauth_refresh_tokens set status = 'revoked' where grant_id = any($1) and status = 'active'`, [ids]);
       await c.query(`delete from oauth_access_tokens where grant_id = any($1)`, [ids]);
     }
+    await c.query(`delete from oauth_codes where expires_at < now() - interval '1 hour' and (grant_id is null or used_at is null)`);
+    await c.query(`delete from oauth_pending_requests where expires_at < now() - interval '1 hour'`);
+    await c.query(`delete from oauth_access_tokens where expires_at < now()`);
+    await c.query(`delete from webauthn_challenges where expires_at < now() - interval '1 hour'`);
+    await c.query(`delete from owner_sessions where expires_at < now() - interval '1 day'`);
+    await c.query(`delete from owner_enrollment_codes where expires_at < now() - interval '1 day'`);
+    // Revoked grants keep their audit trail in audit_log; their token rows can go after 7 days.
+    await c.query(
+      `delete from oauth_refresh_tokens t using oauth_grants g
+        where t.grant_id = g.grant_id and g.revoked_at is not null and g.revoked_at < now() - interval '7 days'`
+    );
+    // Revoked grants themselves go after 30 days (their history stays in audit_log), so the
+    // clients that held them can be reclaimed below. One statement, one cutoff: the codes
+    // unlinked are exactly those pointing at the grants deleted.
+    await c.query(
+      `with doomed as (select grant_id from oauth_grants where revoked_at < now() - interval '30 days' for update),
+            unlinked as (update oauth_codes set grant_id = null where grant_id in (select grant_id from doomed))
+       delete from oauth_grants where grant_id in (select grant_id from doomed)`
+    );
+    // Clients with no grant left, unused for 30 days (or registered and never used for 1 day).
+    await c.query(
+      `delete from oauth_clients c
+        where not exists (select 1 from oauth_grants g where g.client_id = c.client_id)
+          and ((c.last_used_at is null and c.created_at < now() - interval '1 day')
+            or (c.last_used_at < now() - interval '30 days'))`
+    );
     return ids;
   });
   if (idle.length) await audit("oauth.idle_grants_revoked", "system", { grants: idle.length, grant_ids: idle });
-  await pool.query(`delete from oauth_codes where expires_at < now() - interval '1 hour' and (grant_id is null or used_at is null)`);
-  await pool.query(`delete from oauth_pending_requests where expires_at < now() - interval '1 hour'`);
-  await pool.query(`delete from oauth_access_tokens where expires_at < now()`);
-  await pool.query(`delete from webauthn_challenges where expires_at < now() - interval '1 hour'`);
-  await pool.query(`delete from owner_sessions where expires_at < now() - interval '1 day'`);
-  await pool.query(`delete from owner_enrollment_codes where expires_at < now() - interval '1 day'`);
-  // Revoked grants keep their audit trail in audit_log; their token rows can go after 7 days.
-  await pool.query(
-    `delete from oauth_refresh_tokens t using oauth_grants g
-      where t.grant_id = g.grant_id and g.revoked_at is not null and g.revoked_at < now() - interval '7 days'`
-  );
-  // Revoked grants themselves go after 30 days (their history stays in audit_log), so the
-  // clients that held them can be reclaimed below. One statement, one cutoff: the codes
-  // unlinked are exactly those pointing at the grants deleted.
-  await pool.query(
-    `with doomed as (select grant_id from oauth_grants where revoked_at < now() - interval '30 days' for update),
-          unlinked as (update oauth_codes set grant_id = null where grant_id in (select grant_id from doomed))
-     delete from oauth_grants where grant_id in (select grant_id from doomed)`
-  );
-  // Clients with no grant left, unused for 30 days (or registered and never used for 1 day).
-  await pool.query(
-    `delete from oauth_clients c
-      where not exists (select 1 from oauth_grants g where g.client_id = c.client_id)
-        and ((c.last_used_at is null and c.created_at < now() - interval '1 day')
-          or (c.last_used_at < now() - interval '30 days'))`
-  );
 }

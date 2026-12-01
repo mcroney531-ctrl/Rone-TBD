@@ -95,13 +95,28 @@ async function tool(accessToken, name, args, headers) {
   const parsed = JSON.parse(res.content[0]?.text ?? "{}");
   return res?.isError ? { http: 200, error: parsed.error } : { http: 200, ok: true, data: parsed };
 }
-// True once some backend is waiting for an advisory lock (the issuance lock, in these tests).
-async function waitForLockWaiter() {
+// True once `count` backends in this test database are waiting for the issuance lock
+// specifically, each blocked by the given holder. An unrelated advisory-lock waiter
+// (another database, another key, another blocker) doesn't count.
+async function waitForLockWaiter(holderPid, count = 1) {
   for (let i = 0; i < 200; i++) {
-    if ((await db.query(`select count(*)::int n from pg_locks where locktype = 'advisory' and not granted`)).rows[0].n > 0) return true;
+    const n = (await db.query(
+      `select count(*)::int n from pg_locks l
+        where l.locktype = 'advisory' and not l.granted
+          and l.database = (select oid from pg_database where datname = current_database())
+          and l.objid::text::bigint = (hashtext('agent_relay.oauth_issuance')::bigint & 4294967295)
+          and $1 = any(pg_blocking_pids(l.pid))`, [holderPid])).rows[0].n;
+    if (n >= count) return true;
     await new Promise((r) => setTimeout(r, 50));
   }
   return false;
+}
+async function holdIssuanceLock() {
+  const { ISSUANCE_LOCK } = await import(path.join(ROOT, "dist/oauth/provider.js"));
+  const c = await db.connect();
+  await c.query("begin"); await c.query(ISSUANCE_LOCK);
+  const pid = (await c.query("select pg_backend_pid() pid")).rows[0].pid;
+  return { c, pid };
 }
 const pkce = () => { const verifier = keep(randomBytes(32).toString("base64url")); return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") }; };
 
@@ -531,6 +546,8 @@ async function main() {
     await purgeExpired();
     const r = (await db.query(`select revoked_reason, (select count(*)::int from oauth_refresh_tokens where grant_id = $1 and status = 'active') active_refresh, (select count(*)::int from oauth_access_tokens where grant_id = $1) access from oauth_grants where grant_id = $1`, [g])).rows[0];
     check(r.revoked_reason === "idle_expired" && r.active_refresh === 0 && r.access === 0, "cleanup revokes a grant that went idle without being presented again, and its tokens", r);
+    const ia = (await db.query(`select payload from audit_log where kind = 'oauth.idle_grants_revoked' and payload->'grant_ids' ? $1`, [g])).rowCount;
+    check(ia === 1, "cleanup's idle revocation is audited with that grant's ID", { matching: ia });
     check((await tool(t.access_token, "whoami", {})).http === 401, "the idle grant's access token stays refused after cleanup");
   }
 
@@ -574,7 +591,6 @@ async function main() {
   }
   {
     // remove-client: one transaction under the issuance lock.
-    const { ISSUANCE_LOCK } = await import(path.join(ROOT, "dist/oauth/provider.js"));
     const rc = await register({ client_name: "removable", redirect_uris: [CB], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
     const t = await login(rc);
     const gid = (await db.query(`select grant_id from oauth_grants where client_id = $1 and revoked_at is null`, [rc.client_id])).rows[0].grant_id;
@@ -596,15 +612,14 @@ async function main() {
     const failed = await cli(["dist/scripts/oauthGrants.js", "remove-client", rc.client_id]);
     await db.query(`drop trigger oauth_test_block on oauth_clients`); await db.query(`drop function oauth_test_block_delete()`);
     const afterFail = await holds();
-    check(failed.code !== 0 && JSON.stringify(afterFail) === JSON.stringify(start) && (await tool(t.access_token, "whoami", {})).ok === true,
+    check(failed.code !== 0 && /blocked by test/.test(failed.out) && JSON.stringify(afterFail) === JSON.stringify(start) && (await tool(t.access_token, "whoami", {})).ok === true,
       "remove-client failing at its last step changes nothing: the grant stays live (one transaction)", { code: failed.code, afterFail });
     // Serialization: while the issuance lock is held elsewhere, remove-client waits and changes nothing.
-    const holder = await db.connect();
-    await holder.query("begin"); await holder.query(ISSUANCE_LOCK);
+    const holder = await holdIssuanceLock();
     const pending = cli(["dist/scripts/oauthGrants.js", "remove-client", rc.client_id]);
-    const waited = await waitForLockWaiter();
+    const waited = await waitForLockWaiter(holder.pid);
     const midway = await holds();
-    await holder.query("commit"); holder.release();
+    await holder.c.query("commit"); holder.c.release();
     check(waited && JSON.stringify(midway) === JSON.stringify(start), "remove-client waits for the issuance lock and changes nothing until it has it", { waited, midway });
     const done = await pending;
     const end = await holds();
@@ -612,6 +627,24 @@ async function main() {
     check((await tool(t.access_token, "whoami", {})).http === 401, "the removed client's access token is refused");
     const a = (await db.query(`select payload as detail from audit_log where kind = 'oauth.client_removed' order by audit_id desc limit 1`)).rows[0]?.detail;
     check(a?.client_id === rc.client_id && Array.isArray(a?.grant_ids) && a.grant_ids.includes(gid), "remove-client is audited with the grant IDs it revoked", a);
+  }
+  {
+    // remove-client vs cleanup, on the rows they both touch: an old revoked grant with a used
+    // code still linked. They lock those rows in opposite orders, so both must take the
+    // issuance lock first. Hold it, start both, require both to queue behind it, release.
+    const { purgeExpired } = await import(path.join(ROOT, "dist/oauth/provider.js"));
+    const rc = await register({ client_name: "removable-2", redirect_uris: [CB], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
+    const og = (await db.query(`insert into oauth_grants (agent_id, client_id, scopes, resource, created_at, revoked_at, revoked_reason) values ($1, $2, '{relay.read}', $3, now() - interval '60 days', now() - interval '31 days', 'test') returning grant_id`, [GPT, rc.client_id, RESOURCE])).rows[0].grant_id;
+    await db.query(`insert into oauth_codes (code_hash, client_id, agent_id, scopes, redirect_uri, code_challenge, resource, expires_at, used_at, grant_id) values ($1, $2, $3, '{relay.read}', $4, 'x', $5, now() - interval '31 days', now() - interval '31 days', $6)`, ["rm2-code-" + run, rc.client_id, GPT, CB, RESOURCE, og]);
+    const holder = await holdIssuanceLock();
+    const removal = cli(["dist/scripts/oauthGrants.js", "remove-client", rc.client_id]);
+    const cleanup = purgeExpired().then(() => "ok", (e) => e.message);
+    const bothQueued = await waitForLockWaiter(holder.pid, 2);
+    await holder.c.query("commit"); holder.c.release();
+    const [r, p] = await Promise.all([removal, cleanup]);
+    const left = (await db.query(`select (select count(*)::int from oauth_clients where client_id = $1) clients, (select count(*)::int from oauth_grants where grant_id = $2) grants`, [rc.client_id, og])).rows[0];
+    check(bothQueued && r.code === 0 && p === "ok" && left.clients === 0 && left.grants === 0,
+      "remove-client and cleanup on the same old grant both wait for the issuance lock, then both succeed (no deadlock)", { bothQueued, removal: r.code, cleanup: p, left });
   }
   const ch = await db.query(`select challenge from webauthn_challenges`);
   check(ch.rowCount > 0 && ch.rows.every((r) => /^[0-9a-f]{64}$/.test(r.challenge)), "WebAuthn challenges are stored only as SHA-256 hashes", { n: ch.rowCount });
@@ -647,15 +680,13 @@ async function main() {
     // Lock order: hold the issuance lock as an approval would, start recovery, then take a
     // passkey row lock as that approval's assertion check would. Recovery must be waiting for
     // the issuance lock without holding any passkey row, so the row lock is granted at once.
-    const { ISSUANCE_LOCK } = await import(path.join(ROOT, "dist/oauth/provider.js"));
-    const holder = await db.connect();
-    await holder.query("begin"); await holder.query(ISSUANCE_LOCK);
+    const holder = await holdIssuanceLock();
     await page.click("#go");
-    const waited = await waitForLockWaiter();
+    const waited = await waitForLockWaiter(holder.pid);
     let rowLock = "ok";
-    try { await holder.query(`set local lock_timeout = '5s'`); await holder.query(`select credential_id from owner_passkeys where revoked_at is null for update`); }
+    try { await holder.c.query(`set local lock_timeout = '5s'`); await holder.c.query(`select credential_id from owner_passkeys where revoked_at is null for update`); }
     catch (e) { rowLock = e.message; }
-    await holder.query(rowLock === "ok" ? "commit" : "rollback").catch(() => {}); holder.release();
+    await holder.c.query(rowLock === "ok" ? "commit" : "rollback").catch(() => {}); holder.c.release();
     await page.waitForFunction(() => /enrolled|fail|invalid/i.test(document.getElementById("msg").textContent), null, { timeout: 15000 }).catch(() => {});
     const recovered = /previous passkeys were revoked/.test(await page.textContent("#msg"));
     // Both must hold: if recovery locked a passkey row first, Postgres breaks the deadlock by
@@ -695,7 +726,7 @@ async function main() {
     let purgeErr = null; try { await purgeExpired(); } catch (e) { purgeErr = e.message; }
     const oc = (await db.query(`select grant_id from oauth_codes where code_hash = $1`, [ocode])).rows[0];
     check(purgeErr === null && (await db.query(`select 1 from oauth_grants where grant_id = $1`, [og])).rowCount === 0 && oc && oc.grant_id === null,
-      "cleanup unlinks codes from, and deletes, grants revoked over 30 days ago in one statement", { purgeErr, code: oc });
+      "cleanup unlinks a used code from a grant revoked over 30 days ago and deletes the grant (end state; the single statement is verified by reading)", { purgeErr, code: oc });
     const n = (await db.query(`select count(*)::int n from oauth_clients`)).rows[0].n;
     for (let i = n; i < 49; i++) await db.query(`insert into oauth_clients (client_id, client_name, redirect_uris, metadata) values ($1, 'filler', '[]', '{}')`, [`filler-${i}-${run}`]);
     const race = await Promise.all(Array.from({ length: 6 }, (_, i) => register({ client_name: "race-" + i, redirect_uris: [CB], token_endpoint_auth_method: "none" })));
