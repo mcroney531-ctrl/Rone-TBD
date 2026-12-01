@@ -17,8 +17,10 @@
 -- Lock order matches the application's: a send writes messages first and events last
 -- ("insert events last", OPERATIONS.md). Taking messages first means a send already in
 -- flight finishes before this proceeds, instead of the two deadlocking (one aborted).
--- Both locks are held until this commits.
-lock table messages in share row exclusive mode;
+-- ACCESS EXCLUSIVE from the start, the level the constraint swap below needs: taking a
+-- weaker lock and upgrading later would let a reader slip in between and deadlock with the
+-- upgrade. Both locks are held until this commits.
+lock table messages in access exclusive mode;
 -- Excludes every event writer and reader, so the backfill and the new trigger see one
 -- consistent table.
 lock table events in access exclusive mode;

@@ -117,8 +117,8 @@ R6 adds the project boundary for restricted agents (migration 007, `src/authz.ts
     - `POST /admin/agents`, which is disabled unless `ADMIN_SECRET` is set, has the same rules.
     - Any caller object without an explicit `scope: "all"` is treated as restricted.
 16. **Migration 009 locks.**
-    - It locks `messages` (`SHARE ROW EXCLUSIVE`) first, then `events` (`ACCESS EXCLUSIVE`), the same order a send takes them. A send already in flight finishes first instead of deadlocking with the migration. Staging's relay database applied the earlier version, which locked `events` first; that version is superseded and is validated only by its own runs.
-    - **Drain traffic before 009** in production anyway: it holds both locks through the backfill and index build.
+    - It locks `messages` first, then `events`, both `ACCESS EXCLUSIVE`, the same order a send takes them. Taking the full lock on `messages` at the start (rather than upgrading later) means no reader can slip in between and deadlock with the upgrade. A send already in flight finishes first instead of deadlocking with the migration. Staging's relay database applied the earlier version, which locked `events` first; that version is superseded and is validated only by its own runs.
+    - **Drain traffic before 009** in production, including manual sessions: it holds both locks through the backfill and index build. With traffic, a reader that has touched `events` and then wants `messages` can still deadlock with it. Postgres aborts one side; 009 is one transaction, so if it is the one aborted, nothing is applied and it can simply be re-run.
     - Both are held until 009 commits, so every reader and writer of those tables waits. That's milliseconds on today's volume; measure it in the production-copy rehearsal.
     - `lock_timeout` bounds only acquisition, not the backfill.
 17. **Rollback after 009.**
