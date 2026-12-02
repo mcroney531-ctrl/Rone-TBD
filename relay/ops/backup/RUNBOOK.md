@@ -2,6 +2,8 @@
 
 The relay's production database is backed up nightly to Cloudflare R2, outside Railway. Backups are encrypted to Rone's `age` key, and only Rone can decrypt them, on Rone's PC.
 
+Rone's key is **post-quantum** (`age1pq1…`, ML-KEM-768 + X25519). Encrypting to it or decrypting with it needs `age` 1.3 or newer, both in the job image (built from source at v1.3.1) and on Rone's PC. The restore job's one-time key is a classic X25519 key, which every version handles.
+
 **Recovery targets** (targets, not guarantees):
 - At most 24 hours of lost data, from nightly backups.
 - About 20 to 30 minutes to restore once the decision is made.
@@ -139,6 +141,7 @@ Only after this do you reopen access.
 |---|---|
 | Monthly | A restore drill, about 15 minutes |
 | On every healthchecks.io email | Investigate the same day |
+| On an `age` upgrade on Rone's PC | Nothing, unless a new release changes the key format. The job image pins its own `age` |
 | On a Postgres major upgrade | Move the job image's `postgres:<major>` tag with it, since `pg_dump` must be at least as new as the server |
 | Yearly, or on exposure | Rotate the R2 token. Rotate `BACKUP_ROLE_PASSWORD` with `setup-role.sh`. |
 | Always | Keep two copies of `fs-backup-key.txt`: a password manager and offline. Lose both and every backup is unreadable. |

@@ -18,6 +18,8 @@ case "$PREFIX" in nightly|pre-migration) ;; *) refuse "BACKUP_PREFIX must be nig
 BACKUP_DATABASE_URL="$(backup_url 2>/dev/null)" || refuse "no database connection configured (BACKUP_DATABASE_URL, or BACKUP_ROLE_PASSWORD with BACKUP_DB_HOST and BACKUP_DB_NAME)"
 [ -n "${AGE_RECIPIENT:-}" ] || refuse "AGE_RECIPIENT is not set"
 case "$AGE_RECIPIENT" in age1*) ;; *) refuse "AGE_RECIPIENT is not an age public key" ;; esac
+# Prove this image can encrypt to the key before touching the database (e.g. a post-quantum key needs age >= 1.3).
+echo preflight | age -r "$AGE_RECIPIENT" >/dev/null 2>&1 || refuse "this image cannot encrypt to AGE_RECIPIENT (age $(age --version 2>/dev/null))"
 
 STAMP="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
 RUN_ID="${RAILWAY_DEPLOYMENT_ID:-local}"
