@@ -7,7 +7,7 @@ pass=0; failn=0
 ok()   { log "ok   $1"; pass=$((pass+1)); }
 bad()  { log "FAIL $1"; failn=$((failn+1)); }
 denied() { # denied "label" "sql": must fail with insufficient privilege (42501) or must-be-owner
-  local out; out="$(psql "$URL" -XAtq -v ON_ERROR_STOP=1 -c "set default_transaction_read_only = off" -c "begin" -c "$2" -c "rollback" 2>&1)" \
+  local out; out="$(psql "${DURL:-$URL}" -XAtq -v ON_ERROR_STOP=1 -c "set default_transaction_read_only = off" -c "begin" -c "$2" -c "rollback" 2>&1)" \
     && bad "$1: was allowed" || { grep -qiE "permission denied|must be owner|must be superuser" <<<"$out" && ok "$1: refused by privileges" || bad "$1: failed for another reason: ${out:0:120}"; }
 }
 T="$(psql "$URL" -XAtq -c "select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relkind='r' order by 1 limit 1")"
@@ -40,6 +40,11 @@ for db in $(psql "$URL" -XAtq -c "select datname from pg_database where not dati
     0/*) ok "database $db: can read none of its ${r#0/} application tables" ;;
     *) bad "database $db: can read ${r%/*} of ${r#*/} tables; stop and review" ;;
   esac
+  # Reading isn't the only risk: prove it can't leave anything behind there either.
+  if [ "$r" != no-connect ]; then
+    DURL="$other" denied "database $db: create table" "create table public.backup_probe (x int)"
+    DURL="$other" denied "database $db: create schema" "create schema backup_probe"
+  fi
 done
 log "role check: $pass ok, $failn failed"
 [ "$failn" = 0 ]
