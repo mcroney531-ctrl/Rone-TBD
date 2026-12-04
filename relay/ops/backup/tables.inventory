@@ -1,0 +1,34 @@
+# Every table the relay's schema can contain, across released and pending migrations (001-009,
+# including 008_oauth). One line each: <kind> <table>, all in schema public.
+#
+#   credential  holds something that grants access, or state an attacker could replay. A drill restore
+#               deletes these inside the restore transaction; recovery keeps them and blocks on
+#               RUNBOOK "Reconcile credentials".
+#   data        everything else.
+#
+# restore.sh (drill mode) and drill-smoke.mjs refuse a database with any table not listed here, so a
+# new migration that adds a table must add it here too, or drills fail closed.
+credential agent_credentials
+credential oauth_access_tokens
+credential oauth_refresh_tokens
+credential oauth_codes
+credential oauth_pending_requests
+credential oauth_grant_sessions
+credential oauth_grants
+credential owner_sessions
+credential owner_enrollment_codes
+credential webauthn_challenges
+credential owner_passkeys
+data agents
+data agent_project_access
+data audit_log
+data events
+data handoffs
+data message_receipts
+data messages
+data oauth_clients
+data project_state
+data projects
+data schema_migrations
+data sessions
+data thread_resolutions

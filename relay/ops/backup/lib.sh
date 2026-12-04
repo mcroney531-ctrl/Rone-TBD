@@ -1,8 +1,27 @@
-# Shared helpers, sourced by backup.sh and restore.sh. Never prints secrets or connection strings.
+# Shared helpers, sourced by backup.sh, restore.sh, setup-role.sh and verify-role.sh.
+# Never prints secrets or connection strings.
 set -Eeuo pipefail
+shopt -s inherit_errexit
 umask 077
 
+BACKUP_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INVENTORY="${INVENTORY_FILE:-$BACKUP_HOME/tables.inventory}"
+ALLOWED_SIGNERS="${ALLOWED_SIGNERS_FILE:-$BACKUP_HOME/allowed_signers}"
+SIGN_NAMESPACE="fs-relay-backup"
+
 log() { printf 'BACKUP %s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+
+# A directory for key material: memory-backed /dev/shm when the container has it, else the container's
+# own temp directory (discarded with the container). Says which, so the log never overstates it.
+secure_dir() {
+  local d
+  if [ -d /dev/shm ] && [ -w /dev/shm ] && d="$(mktemp -d -p /dev/shm 2>/dev/null)"; then
+    log "key material is held in memory-backed /dev/shm" >&2
+  else
+    d="$(mktemp -d)"; log "key material is held in the container's temp directory (no writable /dev/shm)" >&2
+  fi
+  printf '%s' "$d"
+}
 
 # ---------- R2, through rclone. Credentials come only from the environment (sealed variables). ----------
 # no_check_bucket: the token is object-scoped and cannot create or inspect the bucket itself.
@@ -15,18 +34,29 @@ export RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
 R2_BUCKET="${R2_BUCKET:-fs-relay-backups}"
 R2_ROOT="${R2_ROOT:-r2:$R2_BUCKET}"   # tests point this at a local directory
 
-r2_exists() { rclone lsf --files-only "$R2_ROOT/$(dirname "$1")/" 2>/dev/null | grep -qxF "$(basename "$1")"; }
-r2_put()    { rclone copyto --quiet "$1" "$R2_ROOT/$2"; }
-r2_get()    { rclone copyto --quiet "$R2_ROOT/$1" "$2"; }
-r2_del()    { rclone deletefile --quiet "$R2_ROOT/$1" 2>/dev/null; }
-r2_ls()     { rclone lsf --files-only "$R2_ROOT/$1" 2>/dev/null; }
+# r2_exists KEY: 0 present, 1 absent, 2 the listing itself failed. A failed listing is never "absent".
+r2_exists() {
+  local listing
+  listing="$(rclone lsf --files-only "$R2_ROOT/$(dirname "$1")/" 2>/dev/null)" || return 2
+  grep -qxF "$(basename "$1")" <<<"$listing" || return 1
+}
+# Create-only upload: If-None-Match makes R2 refuse to replace an existing object (the bucket lock is
+# the primary guarantee for nightly/ and pre-migration/; this covers the race between check and write).
+r2_put_new() { rclone copyto --quiet --header-upload "If-None-Match: *" "$1" "$R2_ROOT/$2"; }
+r2_put()     { rclone copyto --quiet "$1" "$R2_ROOT/$2"; }
+r2_put_status() { timeout 60 rclone copyto --quiet "$1" "$R2_ROOT/$2"; }   # bounded: never holds up the success ping
+r2_get()     { rclone copyto --quiet "$R2_ROOT/$1" "$2"; }
+r2_del()     { rclone deletefile --quiet "$R2_ROOT/$1" 2>/dev/null; }
 
 # ---------- healthchecks.io. Optional, so tests can run without it. ----------
+# curl's own error text is discarded: the ping URL is a secret and must never reach a log.
 hc() { # hc start|success|fail [message]
   [ -n "${HC_PING_URL:-}" ] || return 0
-  local suffix=""
+  local suffix="" rc=0
   case "$1" in start) suffix=/start ;; fail) suffix=/fail ;; esac
-  curl -fsS -m 10 --retry 3 --data-raw "${2:-}" "$HC_PING_URL$suffix" >/dev/null || log "warning: healthchecks ping ($1) did not go through"
+  curl -fsS -m 10 --retry 3 --data-raw "${2:-}" "$HC_PING_URL$suffix" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 0 ] || log "warning: healthchecks ping ($1) did not go through (curl exit $rc)"
+  return 0
 }
 
 # ---------- a throwaway Postgres inside this container, unix socket only ----------
@@ -40,36 +70,88 @@ verify_pg_start() {
 }
 verify_pg_stop() { if [ -d "$VERIFY_DIR/data" ]; then pg_ctl -D "$VERIFY_DIR/data" -m immediate stop >/dev/null 2>&1 || true; fi; rm -rf "$VERIFY_DIR"; }
 
-# ---------- facts about a database ----------
-# Exact row counts for every table in public, as JSON. Pass the SQL through a caller-provided psql
-# runner so the backup can take them inside its exported snapshot.
-SQL_COUNTS_BUILDER="select coalesce(string_agg(format('select %L t, count(*) n from public.%I', c.relname, c.relname), ' union all ' order by c.relname), 'select null::text t, 0::bigint n where false')
-  from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','p')"
-SQL_LEDGER="select coalesce(json_agg(filename order by filename), '[]') from schema_migrations"
-
-# Sequence safety invariant. Sequence state is NOT covered by MVCC snapshots, so it is never compared
-# for equality; instead, for every sequence owned by a column, the next value it would hand out must be
-# above that column's current maximum. Builds one query; returns [{sequence, column, ok}, ...].
-SQL_SEQ_BUILDER="select coalesce('select coalesce(json_agg(x order by x->>''sequence''), ''[]'') from (' || string_agg(format(
-    'select json_build_object(''sequence'', %L, ''column'', %L, ''ok'',
-        (select coalesce(s.last_value + s.increment_by, s.start_value) from pg_sequences s where s.schemaname = ''public'' and s.sequencename = %L)
-        > coalesce((select max(%I) from public.%I), 0)) x',
-    sq.relname, t.relname || '.' || a.attname, sq.relname, a.attname, t.relname), ' union all ') || ') q',
-  'select ''[]''::json')
-  from pg_class sq
-  join pg_namespace n on n.oid = sq.relnamespace and n.nspname = 'public'
-  join pg_depend d on d.classid = 'pg_class'::regclass and d.objid = sq.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a','i')
-  join pg_class t on t.oid = d.refobjid
-  join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
-  where sq.relkind = 'S'"
-
-# Schema as text, comparable across servers: no owners, no privileges, no comments, no blank lines.
-# The \restrict/\unrestrict lines newer pg_dump emits carry a random key, so they're dropped too.
-schema_text() { pg_dump "$1" --schema-only --no-owner --no-acl ${2:+--snapshot="$2"} | grep -v -e '^--' -e '^$' -e '^\\restrict' -e '^\\unrestrict' -e '^SET ' -e '^SELECT pg_catalog.set_config'; }
-
+# ---------- connection URLs ----------
+# url_with_db URL DB: the same connection, pointed at another database. Parses the URI into authority,
+# path and query and rebuilds it with the name percent-encoded; no substring replacement.
+url_with_db() {
+  local re='^(postgres(ql)?://[^/?#]*)(/[^?#]*)?(\?[^#]*)?$'
+  [[ "$1" =~ $re ]] || { echo "url_with_db: unsupported connection URL form" >&2; return 1; }
+  printf '%s/%s%s' "${BASH_REMATCH[1]}" "$(jq -rn --arg d "$2" '$d|@uri')" "${BASH_REMATCH[4]}"
+}
 # The backup role's URL, built from non-secret parts plus the sealed password, so no full URL with a
 # password ever has to be pasted anywhere. BACKUP_DATABASE_URL, if set, wins.
 backup_url() {
   if [ -n "${BACKUP_DATABASE_URL:-}" ]; then printf '%s' "$BACKUP_DATABASE_URL"; return; fi
   printf 'postgresql://relay_backup:%s@%s:%s/%s' "${BACKUP_ROLE_PASSWORD:?}" "${BACKUP_DB_HOST:?}" "${BACKUP_DB_PORT:-5432}" "${BACKUP_DB_NAME:?}"
+}
+
+# ---------- table inventory ----------
+inventory() { awk -v k="$1" '$1 == k { print $2 }' "$INVENTORY"; }   # inventory credential|data
+
+# ---------- signatures (provenance of every backup) ----------
+# The backup job signs each manifest with its own key (sealed BACKUP_SIGNING_KEY); restore verifies it
+# against the public key pinned in allowed_signers before anything reaches pg_restore.
+sign_file()   { ssh-keygen -Y sign -q -f "$1" -n "$SIGN_NAMESPACE" "$2" </dev/null >/dev/null 2>&1; }
+verify_file() { ssh-keygen -Y verify -f "$ALLOWED_SIGNERS" -I "$SIGN_NAMESPACE" -n "$SIGN_NAMESPACE" -s "$1.sig" <"$1" >/dev/null 2>&1; }
+signers_pinned() { grep -qE '^fs-relay-backup[[:space:]].*ssh-ed25519 ' "$ALLOWED_SIGNERS" 2>/dev/null; }
+
+# ---------- facts about a database ----------
+# Exact row counts for every table in public, as a query that returns one JSON object.
+SQL_COUNTS_BUILDER="select 'select coalesce(json_object_agg(t, n), ''{}'') from (' || coalesce(string_agg(format('select %L t, count(*) n from public.%I', c.relname, c.relname), ' union all ' order by c.relname), 'select null::text t, 0::bigint n where false') || ') s'
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','p')"
+SQL_LEDGER="select coalesce(json_agg(filename order by filename), '[]') from schema_migrations"
+
+# Sequence safety invariant. Sequence state is outside MVCC snapshots, so it is never compared for
+# equality. For each sequence in public: the next value it will actually hand out (from the sequence's
+# own last_value and is_called, not pg_sequences, which is null after setval(..., false)) must be above
+# the owning column's maximum and within the sequence's bounds. Descending, cycling and unowned
+# sequences are refused as unsupported; the relay uses none. Returns a query yielding
+# [{sequence, column, ok, detail}, ...].
+SQL_SEQ_BUILDER="$(cat <<'SQL'
+with seqs as (
+  select sq.oid, sq.relname from pg_class sq join pg_namespace n on n.oid = sq.relnamespace
+  where n.nspname = 'public' and sq.relkind = 'S'
+), owned as (
+  select s.oid, s.relname, t.relname as tname, a.attname as col
+  from seqs s
+  join pg_depend d on d.classid = 'pg_class'::regclass and d.objid = s.oid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a','i')
+  join pg_class t on t.oid = d.refobjid
+  join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
+), parts as (
+  select format($q$select json_build_object('sequence', %L, 'column', %L, 'ok', v.ok, 'detail', v.detail) x from (
+      select (p.seqincrement > 0 and not p.seqcycle and st.nxt <= p.seqmax and (m.mx is null or st.nxt > m.mx)) as ok,
+             format('next=%%s max=%%s increment=%%s cycle=%%s', st.nxt, m.mx, p.seqincrement, p.seqcycle) as detail
+      from (select case when s.is_called then s.last_value::numeric + p2.seqincrement else s.last_value::numeric end as nxt
+              from public.%I s, pg_sequence p2 where p2.seqrelid = %s) st,
+           (select max(%I)::numeric as mx from public.%I) m,
+           pg_sequence p where p.seqrelid = %s) v$q$,
+    o.relname, o.tname || '.' || o.col, o.relname, o.oid, o.col, o.tname, o.oid) as q
+  from owned o
+  union all
+  select format($q$select json_build_object('sequence', %L, 'column', null, 'ok', false, 'detail', 'not owned by a column (unsupported)') x$q$, s.relname)
+  from seqs s where s.oid not in (select oid from owned)
+)
+select coalesce('select coalesce(json_agg(x order by x->>''sequence''), ''[]'') from (' || string_agg(q, ' union all ') || ') z',
+                'select ''[]''::json')
+from parts
+SQL
+)"
+
+# Schema as text, comparable across servers: no owners, no privileges. Only pg_dump's own boilerplate
+# is removed (comment headers, blank lines, SET lines, the search_path reset, \restrict/\unrestrict with
+# their random key), and only outside dollar-quoted function bodies, which are compared verbatim.
+schema_text() {
+  pg_dump "$1" --schema-only --no-owner --no-acl ${2:+--snapshot="$2"} | awk '
+    {
+      line = $0
+      if (!body) {
+        if (line == "" || line == "--" || line ~ /^-- /) next
+        if (line ~ /^\\(restrict|unrestrict) [A-Za-z0-9]+$/) next
+        if (line ~ /^SET [a-z_]+ = .*;$/) next
+        if (line ~ /^SELECT pg_catalog\.set_config\(.search_path., .., false\);$/) next
+      }
+      print line
+      n = gsub(/\$[A-Za-z_0-9]*\$/, "&", line)
+      if (n % 2 == 1) body = !body
+    }'
 }

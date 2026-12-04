@@ -1,8 +1,8 @@
 # Relay backups: runbook
 
-The relay's production database is backed up nightly to Cloudflare R2, outside Railway. Backups are encrypted to Rone's `age` key, and only Rone can decrypt them, on Rone's PC.
+The relay's production database is backed up nightly to Cloudflare R2, outside Railway. Backups are encrypted to Rone's `age` key, and only Rone can decrypt them, on Rone's PC. Each backup is also **signed** by the backup job, and restore refuses anything the job didn't sign.
 
-Rone's key is **post-quantum** (`age1pq1…`, ML-KEM-768 + X25519). Encrypting to it or decrypting with it needs `age` 1.3 or newer, both in the job image (built from source at v1.3.1) and on Rone's PC. The restore job's one-time key is a classic X25519 key, which every version handles.
+Rone's key is **post-quantum** (`age1pq1…`, ML-KEM-768 + X25519). Encrypting to it or decrypting with it needs `age` 1.3 or newer, both in the job image (built from source at v1.3.1) and on Rone's PC. The restore job's one-time key is a classic X25519 key, which every version handles. The signature is Ed25519 (not post-quantum); it proves origin, not secrecy.
 
 **Recovery targets** (targets, not guarantees):
 - At most 24 hours of lost data, from nightly backups.
@@ -15,15 +15,18 @@ Rone's key is **post-quantum** (`age1pq1…`, ML-KEM-768 + X25519). Encrypting t
 |---|---|---|
 | `relay-backup` | Railway, `agent-relay-cockpit`, cron `17 8 * * *` UTC | `backup.sh` with `BACKUP_PREFIX=nightly` |
 | `relay-backup-manual` | Same project, no cron | `backup.sh` with `BACKUP_PREFIX=pre-migration`. Start it by redeploying. |
-| Backups | R2 `fs-relay-backups/nightly/` (35 days) and `pre-migration/` (180 days) | Bucket-locked for their whole retention: no delete, no overwrite, even with valid credentials |
+| Backups | R2 `fs-relay-backups/nightly/` (35 days) and `pre-migration/` (180 days) | Bucket-locked for their whole retention: no delete, no overwrite, even with valid credentials. Uploads are also create-only (`If-None-Match: *`). |
 | Status | R2 `status/latest-<prefix>.json` | Informational only. Not recovery evidence. |
-| Alerts | healthchecks.io check `fs-relay-backup` | Emails on an explicit failure, or when no success arrives within 26 hours |
+| Alerts | healthchecks.io check `fs-relay-backup` | Emails on an explicit failure (including configuration and start-up failures), or when no success arrives within 26 hours |
+| Signing key | Sealed `BACKUP_SIGNING_KEY` on both backup services; public half pinned in `allowed_signers` (in the repository and the image) | Signs every manifest; restore verifies before anything touches a database |
 | Restore drill | A throwaway Railway project with an empty Postgres, a `restore` service and a `smoke` service | `restore.sh`, then `drill-smoke.mjs` |
+| Tests | `test/regress.sh` against a throwaway server | Role, backup, restore and smoke regression cases |
 
 **Each backup** is one file, `<prefix>/<UTC time>_<deployment id>.tar.age`. It's a tar archive, encrypted to Rone's public key, containing:
 - **`data.dump`:** the database, in `pg_dump` custom format, without owners or privileges.
 - **`schema.sql`:** the schema, as captured in the same snapshot.
-- **`manifest.json`:** exact row counts and the migration ledger from that snapshot, the sequence safety invariant, and checksums.
+- **`manifest.json`:** the object's own name, exact row counts and the migration ledger from that snapshot, the sequence safety invariant, and checksums of the other files.
+- **`manifest.json.sig`:** the backup job's signature over the manifest.
 
 ## Before every consequential migration or deploy
 
@@ -51,43 +54,58 @@ age -d -i rt-recipient.txt -o rt-back.bin rt-step2.age
 Remove-Item rt-*
 ```
 
-This encrypts 5 MB of random data to your key, then decrypts and re-encrypts it in one pipe, exactly as a restore does. Finally it checks the result byte for byte.
+This encrypts 5 MB of random data to your key, then decrypts and re-encrypts it in one pipe, exactly as a restore does. Finally it checks the result byte for byte. (Done 2026-12-02: `True`.)
+
+## The backup job's signing key (one-time, before go-live)
+
+Rone generates it on the PC, in PowerShell 7, in the `fs-backup` folder. Press Enter twice when asked for a passphrase (the job can't type one):
+
+```powershell
+ssh-keygen -t ed25519 -C fs-relay-backup -f fs-backup-signing
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\fs-backup-signing")) | Set-Clipboard
+```
+
+- Paste the clipboard into the sealed variable `BACKUP_SIGNING_KEY` on both backup services. Keep `fs-backup-signing` in the password manager.
+- Send Claude only `fs-backup-signing.pub` (one line starting `ssh-ed25519`). It is committed to `allowed_signers`, and the image is rebuilt.
+- Until a key is pinned, backup and restore both refuse to run. A backup whose key doesn't match the pinned one is refused, with a `/fail` alert.
+- **Rotating:** generate a new key, add its line to `allowed_signers` (keep the old line so older backups still verify), update the sealed variable, redeploy.
 
 ## Restore: the shared procedure (drill or real recovery)
 
 **Your private key never leaves your PC.** The restore job proves itself through its Railway log, which is the trusted channel. Don't take a one-time key or object name from chat.
 
-1. **Claude:** start the `restore` job against an **empty** target database, with `RESTORE_MODE=drill` or `recovery`. It refuses a non-empty target.
-2. **Rone:** in the Cloudflare dashboard, download the chosen backup from `nightly/` or `pre-migration/`.
-3. **Rone:** in Railway, open the restore job's **Deploy Logs**. Copy two lines from there:
+1. **Rone:** in the Cloudflare dashboard, choose the backup in `nightly/` or `pre-migration/` and download it.
+2. **Claude:** set `RESTORE_BACKUP_KEY` on the `restore` service to that object's full name (for example `nightly/2026-12-05T08-17-00Z_ab12cd34.tar.age`), and start it against an **empty** target database with `RESTORE_MODE=drill` or `recovery`. It refuses a target holding any user object.
+3. **Rone:** in Railway, open the restore job's **Deploy Logs**. Check that the `selected backup` line names the file you downloaded, then copy two lines:
    - `ONE-TIME PUBLIC KEY: age1…`
    - `UPLOAD AS: drill/restore-<id>.age`
 4. **Rone**, in PowerShell in the folder with your key and the downloaded file:
    ```powershell
+   cmd /c "age -d -i fs-backup-key.txt <downloaded-file>.tar.age > NUL"
+   if ($LASTEXITCODE -ne 0) { throw "the backup does not decrypt with this key; stop" }
    cmd /c "age -d -i fs-backup-key.txt <downloaded-file>.tar.age | age -r <ONE-TIME PUBLIC KEY> -o restore.age"
+   if ($LASTEXITCODE -ne 0) { throw "re-encryption failed; delete restore.age and stop" }
    ```
-   The decrypted backup exists only in memory for the moment of the pipe. It is never written to disk.
-5. **Rone:** rename `restore.age` to exactly the name from the log, `restore-<id>.age`, and upload it to the bucket's `drill/` folder.
-6. **Rone:** delete the local `restore.age`.
-7. **The job then:**
-   - picks up only that name,
-   - decrypts with its one-time key,
-   - checks the manifest checksums,
-   - restores in a single transaction,
-   - verifies row counts, migration ledger, sequence invariant and schema against the backup's own manifest,
-   - deletes the upload.
+   The first line proves the whole file decrypts (it writes nothing). The second re-encrypts it; the decrypted backup exists only inside the pipe and is never written to disk. If anything still went wrong in the pipe, the job catches it: a truncated or altered archive fails the signature or checksum checks.
+5. **Rone:** rename `restore.age` to exactly the name from the log, `restore-<id>.age`, and upload it to the bucket's `drill/` folder. Then delete the local `restore.age`.
+6. **The job then, before anything touches the database:**
+   - picks up only that name, and decrypts it with its one-time key (held in memory-backed `/dev/shm` when the container has it; the log says which);
+   - verifies the manifest's signature against the pinned key: **an archive the backup job didn't sign is refused**, even one correctly encrypted to the one-time key;
+   - checks the manifest names exactly `RESTORE_BACKUP_KEY`: **a different genuine backup is refused**;
+   - checks every file against the manifest's checksums;
+   - checks every table is listed in `tables.inventory` (drill: refused otherwise; recovery: loud warning).
+7. **Then it restores in one transaction.** In a drill, the same transaction first proves each credential table restored completely, then empties it, so copied credentials are **never committed**. Any failure rolls the whole restore back and the target stays empty.
+8. **Then it verifies** row counts, migration ledger, sequence invariant and schema against the signed manifest. Only after that does a drill get its "verified" marker (`drill_meta.verified`), and only then is the upload deleted.
 
-   The one-time key ends with the container. If the upload wasn't encrypted to *this run's* key, the job refuses it, and the target stays untouched.
+If the job fails after the restore committed, its log says `DRILL TARGET IS NOT VALID`. The smoke test refuses that database anyway (no marker); delete the drill project.
 
 ## Monthly drill
 
 1. Create the drill project: an empty Postgres 18, plus the `restore` and `smoke` services, with `TARGET_DATABASE_URL` pointing at the drill Postgres.
-2. Run the shared procedure with `RESTORE_MODE=drill`. The job **deletes every copied credential** before anything else can use the data:
-   - agent tokens,
-   - OAuth grants, tokens, codes, sessions and passkeys, once those tables exist.
-3. Run `smoke`, which is `drill-smoke.mjs` at the production commit. It refuses to run if any copied credential remains. It creates its own drill-only token, starts the relay, and checks:
+2. Run the shared procedure with `RESTORE_MODE=drill`. The copied credentials (agent tokens; OAuth grants, tokens, codes, sessions, passkeys and challenges, once those tables exist) are never committed to the drill database.
+3. Run `smoke`, which is `drill-smoke.mjs` at the production commit. It refuses to start unless the database carries the verified-drill marker, every table is in `tables.inventory`, and every credential table is empty apart from its own drill-only token. It then starts the relay and checks:
    - `/healthz`,
-   - `whoami`,
+   - `whoami` with its drill-only token,
    - `get_inbox`,
    - `list_events` from 0 against the restored event count,
    - `send_message`.
@@ -114,9 +132,11 @@ So the default is to **rotate everything**, not to trust the restored set:
 
 - **Agent tokens:**
   1. Revoke every restored credential: `update agent_credentials set revoked_at = now() where revoked_at is null`.
-  2. Issue a new token per agent with `npm run create-agent`.
+  2. Issue a new token per agent, with the form that matches the deployed commit:
+     - 59310aa and earlier: `npm run create-agent -- <agent_id> <display_name> <claude|gpt|other> [label]`
+     - R6 and later: `npm run create-agent -- <agent_id> <display_name> <claude|gpt|other> --scope all|restricted [--grant project:observe|participate ...] [--label L]`
   3. Update each launcher's `AGENT_RELAY_TOKEN_*`.
-- **OAuth, once enabled:**
+- **OAuth, once enabled** (to be verified against the OAuth release before it goes live, as part of its rollout gate):
   1. Run `npm run oauth-grants revoke-all`. This ends every grant, unexchanged code and pending request.
   2. Treat restored passkeys as unknown: run owner **recovery** with `npm run owner-code recover`, which revokes every passkey, session and outstanding code, then enroll a new passkey.
   3. Reconnect ChatGPT.
@@ -126,14 +146,24 @@ Only after this do you reopen access.
 
 ## The backup role
 
-`relay_backup` has `SELECT` on the relay database's `public` schema, and nothing else. It has no write privilege anywhere, is not a superuser, and is a member of no other role. Its `default_transaction_read_only` setting is a belt only; the boundary is the grants.
+`relay_backup` can read the relay database's `public` schema, and write nothing anywhere. `setup-role.sh` creates it and can be re-run (to rotate its password). It:
 
-`setup-role.sh` creates it, can be re-run safely, and then runs `verify-role.sh`. That script switches the read-only setting **off** and proves, through actual privileges, that the role:
-- can't `insert`, `update`, `delete`, `truncate`, `create`, `drop` or `alter`,
-- can't read password hashes,
-- can't become the owner,
-- can read every relay table,
-- can read nothing in any other database on the server.
+1. refuses if any other non-superuser login role exists on the server (the PUBLIC revocations below would affect it);
+2. if the role already exists, audits it **before changing anything**, and refuses if it holds more than read access;
+3. applies everything in **one transaction**: the role (login, connection limit 2, no attributes), the belt-only `default_transaction_read_only`, CONNECT on the relay database, SELECT on its tables and sequences (and future ones), and two server hardening steps:
+   - `REVOKE EXECUTE` on the large-object creators (`lo_create`, `lo_creat`, `lo_from_bytea`) `FROM PUBLIC` in the relay database. Large objects persist outside any table, and nothing in the relay uses them. Superusers keep them.
+   - `REVOKE CONNECT ... FROM PUBLIC` on every other database on the server (Railway's default `postgres`). Superusers keep access.
+4. runs `verify-role.sh`. **If verification fails, the role's LOGIN is removed**, so nothing can use a role that didn't pass.
+
+`verify-role.sh` proves the limits two independent ways, and treats a check that can't complete as a failure:
+- **As the owner, in every database the role can connect to**, an effective-privilege audit (`audit.sql`), which counts grants to PUBLIC: any write privilege on any relation or column (system catalogs included; the one exception is PUBLIC's by-design UPDATE on the `pg_settings` view, which is session-only `SET`), USAGE/UPDATE on any sequence, CREATE on any schema or database, executable SECURITY DEFINER routines, the large-object creators and `lo_compat_privileges`, large objects it owns or can write, foreign servers, anything it owns, default privileges, every relay table readable, and nothing readable in any other database. Plus: no role attributes, and membership in no role at all (so no predefined role such as `pg_write_all_data`).
+- **As the role itself, with the read-only setting switched off**: live INSERT, UPDATE, DELETE and TRUNCATE attempts on every table in `public`, CREATE TABLE and CREATE SCHEMA, large-object creation, and reading password hashes, all of which must be refused by privilege; and an actual connection attempt to every database it has no CONNECT on, which must be refused by privilege.
+
+**Accepted residuals:** the role can create TEMPORARY tables (they vanish with its session), and can hold a read-only transaction open within its two connections. Neither persists anything.
+
+## What can appear in logs
+
+The scripts never log the database password, the R2 keys, the healthchecks URL or any private key; healthchecks errors are reduced to curl's exit code. Database connection strings are passed on command lines inside the single-purpose job container, so a process listing *inside that container* could show them. Raw error text from `psql`, `pg_dump` or `rclone` can appear in failure messages; those tools don't print passwords.
 
 ## Maintenance
 
@@ -141,16 +171,17 @@ Only after this do you reopen access.
 |---|---|
 | Monthly | A restore drill, about 15 minutes |
 | On every healthchecks.io email | Investigate the same day |
+| On a new migration that adds a table | Add it to `tables.inventory` as `credential` or `data`, or drills refuse |
 | On an `age` upgrade on Rone's PC | Nothing, unless a new release changes the key format. The job image pins its own `age` |
-| On a Postgres major upgrade | Move the job image's `postgres:<major>` tag with it, since `pg_dump` must be at least as new as the server |
-| Yearly, or on exposure | Rotate the R2 token. Rotate `BACKUP_ROLE_PASSWORD` with `setup-role.sh`. |
+| On a Postgres major upgrade | Move the job image's `postgres:<major>` digest with it, since `pg_dump` must be at least as new as the server. Re-run `test/regress.sh` |
+| Yearly, or on exposure | Rotate the R2 token. Rotate `BACKUP_ROLE_PASSWORD` with `setup-role.sh`. Rotate the signing key (above). |
 | Always | Keep two copies of `fs-backup-key.txt`: a password manager and offline. Lose both and every backup is unreadable. |
 
 ## Later (Agent Ops), documented only
 
 These parts generalize:
-- the pipeline: snapshot, dump, in-container restore check, encrypt, upload, ping,
-- the one-time-key restore handoff,
+- the pipeline: snapshot, dump, in-container restore check, sign, encrypt, upload, ping,
+- the one-time-key restore handoff with signature and selection checks,
 - per-source `latest-*.json` files.
 
-Each source would need its own read-only role, prefix and lock rules. Nothing beyond this one database is built.
+Each source would need its own read-only role, prefix, signing key and lock rules. Nothing beyond this one database is built.

@@ -1,9 +1,11 @@
 // Drill check that a restored database runs a working relay, not just holds the right rows.
 // Run from relay/ (after `npm run build`) at the production commit, after restore.sh in drill mode:
 //   TARGET_DATABASE_URL=... node ops/backup/drill-smoke.mjs
-// Refuses to run unless every copied credential has already been scrubbed: it only ever authenticates
-// with a drill-only token it creates itself.
+// Refuses to run unless (1) restore.sh marked this database as a fully verified drill, (2) every table
+// in it is listed in tables.inventory, and (3) every credential table in that inventory is empty, apart
+// from this script's own drill-only token. It only ever authenticates with that token.
 import pg from "pg";
+import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -18,9 +20,22 @@ if (!URL_) { log("refused: TARGET_DATABASE_URL is not set"); process.exit(2); }
 const db = new pg.Pool({ connectionString: URL_, max: 2 });
 const one = async (sql, p) => (await db.query(sql, p)).rows[0];
 
-// Guard: a drill never runs a relay against production credentials.
-const leftover = await one(`select count(*)::int n from agent_credentials where agent_id <> 'drill-smoke'`);
-if (leftover.n !== 0) { log(`refused: ${leftover.n} copied credentials still present; run restore.sh in drill mode first`); process.exit(2); }
+// Guards: a drill never runs a relay against production credentials, or against an unverified restore.
+const refuse = async (why) => { log(`refused: ${why}`); await db.end(); process.exit(2); };
+const inv = readFileSync(new URL("./tables.inventory", import.meta.url), "utf8").split("\n")
+  .map((l) => l.trim()).filter((l) => l && !l.startsWith("#")).map((l) => l.split(/\s+/));
+const credential = inv.filter(([k]) => k === "credential").map(([, t]) => t);
+const known = new Set(inv.map(([, t]) => t));
+const marker = await one(`select to_regclass('drill_meta.verified') is not null as ok`);
+if (!marker.ok || !(await one(`select count(*)::int n from drill_meta.verified`)).n) await refuse("this database was not marked as a verified drill by restore.sh");
+const tables = (await db.query(`select relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','p')`)).rows.map((r) => r.relname);
+const unknown = tables.filter((t) => !known.has(t));
+if (unknown.length) await refuse(`tables not in tables.inventory: ${unknown.join(", ")}`);
+for (const t of credential.filter((t) => tables.includes(t))) {
+  const extra = t === "agent_credentials" ? ` where agent_id <> 'drill-smoke'` : "";
+  const n = (await one(`select count(*)::int n from public.${t}${extra}`)).n;
+  if (n !== 0) await refuse(`${n} copied credential rows remain in ${t}`);
+}
 
 const project = (await one(`select project_id from projects order by created_at limit 1`))?.project_id;
 const peer = (await one(`select agent_id from agents where agent_id <> 'drill-smoke' order by created_at limit 1`))?.agent_id;

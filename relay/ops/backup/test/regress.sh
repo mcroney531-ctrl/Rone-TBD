@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# Regression tests for the backup tooling, against a real Postgres server, with synthetic data only.
+#   ADMIN_URL   superuser connection to a THROWAWAY server (creates and drops rg_* databases and the
+#               relay_backup role). Never point this at production.
+#   SMOKE_CMD   optional: command that runs drill-smoke.mjs (needs the relay build); smoke cases are
+#               skipped without it.
+# R2 is replaced by a local directory; healthchecks pings are captured by a stub curl on PATH.
+# Each case prints "TEST ok|FAIL <name>"; the last line is "TEST SUMMARY <ok> ok, <failed> failed".
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+A="${ADMIN_URL:?ADMIN_URL (superuser, throwaway server) is required}"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+okn=0; badn=0
+pass() { echo "TEST ok   $1"; okn=$((okn+1)); }
+flunk() { echo "TEST FAIL $1"; badn=$((badn+1)); [ -z "${2:-}" ] || { grep -E 'FAIL|refused|FAILED|ERROR|error' <<<"$2" | grep -v 'check aborted' | head -8; } | sed 's/^/     | /'; }
+q() { psql "$1" -XAtq -v ON_ERROR_STOP=1 -c "$2"; }
+url() { source "$HERE/lib.sh"; url_with_db "$A" "$1"; }
+R="$(url rg_relay)"; O="$(url rg_other)"; TG="$(url rg_target)"
+
+# ---------- fixtures ----------
+mkdir -p "$T/bin" "$T/r2/nightly" "$T/r2/pre-migration" "$T/r2/drill" "$T/r2/status"
+printf '#!/bin/sh\necho "$*" >> %s/hc.log\n' "$T" > "$T/bin/curl"; chmod +x "$T/bin/curl"
+export PATH="$T/bin:$PATH" HC_PING_URL="https://hc.invalid/check" R2_ROOT="$T/r2"
+if age-keygen -pq -o "$T/owner.key" 2>/dev/null; then OWNER_KIND=post-quantum; else age-keygen -o "$T/owner.key" 2>/dev/null; OWNER_KIND=x25519; fi
+export AGE_RECIPIENT="$(age-keygen -y "$T/owner.key")"
+ssh-keygen -q -t ed25519 -N '' -C test-signer -f "$T/sign"; ssh-keygen -q -t ed25519 -N '' -C impostor -f "$T/impostor"
+printf 'fs-relay-backup namespaces="fs-relay-backup" %s\n' "$(cat "$T/sign.pub")" > "$T/allowed"
+export ALLOWED_SIGNERS_FILE="$T/allowed" BACKUP_SIGNING_KEY="$(base64 -w0 "$T/sign")"
+PW="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+export BACKUP_ROLE_PASSWORD="$PW" OWNER_DATABASE_URL="$R"
+[[ "$R" =~ ^(postgres(ql)?://)([^@/]*@)?(.*)$ ]] || { echo "cannot parse ADMIN_URL"; exit 2; }
+export BACKUP_DATABASE_URL="${BASH_REMATCH[1]}relay_backup:$PW@${BASH_REMATCH[4]}"
+echo "TEST info: server $(q "$A" 'show server_version'), age $(age --version), owner key $OWNER_KIND"
+
+reset_cluster() {
+  for d in rg_relay rg_other rg_target rg_noconn; do q "$A" "drop database if exists $d with (force)" >/dev/null; done
+  if [ "$(q "$A" "select count(*) from pg_roles where rolname='relay_backup'")" = 1 ]; then
+    for d in $(q "$A" "select datname from pg_database where datallowconn"); do psql "$(url "$d")" -XAtq -c 'drop owned by relay_backup' >/dev/null 2>&1; done
+    q "$A" 'drop role relay_backup' >/dev/null
+  fi
+  q "$A" 'create database rg_relay' >/dev/null; q "$A" 'create database rg_other' >/dev/null; q "$A" 'create database rg_target' >/dev/null
+  psql "$O" -XAtq -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+create schema extra; create table extra.secret (x int); create table public.secret2 (x int);
+SQL
+  psql "$R" -XAtq -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+create extension if not exists pgcrypto;
+create table schema_migrations (filename text primary key);
+insert into schema_migrations values ('001_init.sql'), ('008_oauth.sql');
+create table agents (agent_id text primary key, display_name text not null default 'x', kind text not null default 'other', created_at timestamptz not null default now());
+create table agent_credentials (credential_id text primary key default encode(gen_random_bytes(16),'hex'), agent_id text not null references agents, token_hash text not null unique, label text, created_at timestamptz not null default now(), last_used_at timestamptz, revoked_at timestamptz);
+create table projects (project_id text primary key, name text, created_at timestamptz not null default now());
+create table events (event_id text primary key default encode(gen_random_bytes(8),'hex'), project_id text references projects, seq bigserial, payload jsonb);
+create table messages (message_id text primary key default encode(gen_random_bytes(8),'hex'), seq bigserial, body jsonb);
+create table oauth_clients (client_id text primary key);
+create table oauth_grants (grant_id text primary key, agent_id text references agents, client_id text references oauth_clients);
+create table oauth_access_tokens (token_hash text primary key, grant_id text not null references oauth_grants on delete cascade);
+create table audit_log (audit_id bigserial primary key, kind text);
+-- A body whose lines look like pg_dump boilerplate: normalization must leave them alone.
+create function public.boilerplate_lookalike() returns text language plpgsql as $$
+begin
+-- this comment is inside a body
+SET x = 1;
+  return 'ok';
+end $$;
+insert into agents (agent_id) select 'a' || g from generate_series(1, 20) g;
+insert into agent_credentials (agent_id, token_hash) select 'a' || g, md5(g::text) from generate_series(1, 20) g;
+insert into projects values ('p1', 'one');
+insert into events (project_id, payload) select 'p1', jsonb_build_object('n', g) from generate_series(1, 500) g;
+insert into messages (body) select jsonb_build_object('n', g) from generate_series(1, 50) g;
+insert into oauth_clients values ('c1'); insert into oauth_grants values ('g1', 'a1', 'c1');
+insert into oauth_access_tokens values ('h1', 'g1'), ('h2', 'g1');
+insert into audit_log (kind) values ('x'), ('y');
+SQL
+  rm -f "$T"/r2/*/* "$T/hc.log"
+}
+run() { local out rc=0; out="$("$@" 2>&1)" || rc=$?; printf '%s' "$out" > "$T/last.out"; return $rc; }
+last() { cat "$T/last.out"; }
+objects() { q "$TG" "select (select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname not in ('pg_catalog','information_schema') and n.nspname !~ '^pg_toast') + (select count(*) from pg_namespace where nspname not in ('public','information_schema') and nspname !~ '^pg_')"; }
+fresh_target() { q "$A" 'drop database if exists rg_target with (force)' >/dev/null; q "$A" 'create database rg_target' >/dev/null; }
+
+# Simulates Rone's PC: decrypt a backup with the owner key, re-encrypt it to the restore job's one-time key.
+handoff() { # handoff <restore log> <backup file or archive dir> [raw]
+  local log="$1" src="$2" otk obj
+  for _ in $(seq 1 100); do grep -q "UPLOAD AS" "$log" 2>/dev/null && break; sleep 0.2; done
+  otk="$(grep -o 'age1[0-9a-z]*' "$log" | head -1)"; obj="$(grep -o 'drill/restore-[^ ]*' "$log" | head -1)"
+  if [ "${3:-}" = raw ]; then tar -C "$src" -cf - manifest.json manifest.json.sig schema.sql data.dump | age -r "$otk" -o "$T/r2/$obj"
+  else age -d -i "$T/owner.key" "$src" | age -r "$otk" -o "$T/r2/$obj"; fi
+}
+restore_with() { # restore_with <selected key> <mode> <src> [raw]; result in $T/last.out
+  fresh_target
+  TARGET_DATABASE_URL="$TG" RESTORE_MODE="$2" RESTORE_BACKUP_KEY="$1" RAILWAY_DEPLOYMENT_ID="rg$RANDOM$RANDOM" RESTORE_WAIT_MIN=1 \
+    bash "$HERE/restore.sh" > "$T/restore.log" 2>&1 & local p=$!
+  handoff "$T/restore.log" "$3" "${4:-}"
+  local rc=0; wait $p || rc=$?; cp "$T/restore.log" "$T/last.out"; return $rc
+}
+unpack() { rm -rf "$T/x"; mkdir "$T/x"; age -d -i "$T/owner.key" "$1" | tar -C "$T/x" -xf -; }
+resign() { rm -f "$T/x/manifest.json.sig"; ssh-keygen -Y sign -q -f "$1" -n fs-relay-backup "$T/x/manifest.json" </dev/null >/dev/null && [ -s "$T/x/manifest.json.sig" ] || echo "TEST harness: could not sign" >&2; }
+
+# ======================= role =======================
+reset_cluster
+if run bash "$HERE/setup-role.sh"; then pass "setup: creates the role and verifies it ($(grep -c ' ok ' "$T/last.out") checks ok)"; else flunk "setup: clean server" "$(last)"; fi
+[ "$(q "$O" "select has_database_privilege('relay_backup', 'rg_other', 'CONNECT')")" = f ] && pass "setup: CONNECT to other databases revoked from PUBLIC" || flunk "setup: other-database CONNECT still allowed"
+grep -q "connection refused by privilege" "$T/last.out" && pass "verify: connection to another database actually refused" || flunk "verify: no live connection refusal" "$(last)"
+
+q "$R" 'grant insert on messages to relay_backup' >/dev/null
+run bash "$HERE/verify-role.sh" && flunk "verify: INSERT on a table other than the first must fail" "$(last)" || { grep -q "write privilege on relation public.messages" "$T/last.out" && grep -q "ALLOWED: insert into public.messages" "$T/last.out" && pass "verify: INSERT grant on a later table caught (audit and live attempt)" || flunk "verify: INSERT caught for the wrong reason" "$(last)"; }
+q "$R" 'revoke insert on messages from relay_backup' >/dev/null
+
+q "$R" 'grant update (body) on messages to public' >/dev/null
+run bash "$HERE/verify-role.sh" && flunk "verify: column-level UPDATE via PUBLIC must fail" "$(last)" || pass "verify: column-level UPDATE granted to PUBLIC caught"
+q "$R" 'revoke update (body) on messages from public' >/dev/null
+
+q "$O" 'grant create on schema extra to public' >/dev/null
+run bash "$HERE/verify-role.sh" && pass "verify: CREATE on a non-public schema elsewhere is harmless while CONNECT is refused" || flunk "verify: unexpected failure with CONNECT refused" "$(last)"
+q "$A" 'grant connect on database rg_other to public' >/dev/null
+run bash "$HERE/verify-role.sh" && flunk "verify: CREATE on a non-public schema in a reachable database must fail" "$(last)" || { grep -q 'CREATE on schema extra' "$T/last.out" && pass "verify: CREATE on non-public schema in another database caught" || flunk "verify: wrong reason" "$(last)"; }
+q "$O" 'revoke create on schema extra from public' >/dev/null; q "$A" 'revoke connect on database rg_other from public' >/dev/null
+
+q "$R" 'grant execute on function lo_create(oid) to public' >/dev/null
+run bash "$HERE/verify-role.sh" && flunk "verify: large-object creation must fail" "$(last)" || { grep -q 'large-object creator lo_create' "$T/last.out" && grep -q 'ALLOWED: select lo_create' "$T/last.out" && pass "verify: large-object creation caught (audit and live attempt)" || flunk "verify: wrong reason" "$(last)"; }
+q "$R" 'revoke execute on function lo_create(oid) from public' >/dev/null
+
+q "$R" "create function public.sd_write() returns void language sql security definer as \$\$ insert into audit_log (kind) values ('sd') \$\$" >/dev/null
+run bash "$HERE/verify-role.sh" && flunk "verify: executable SECURITY DEFINER writer must fail" "$(last)" || { grep -q 'SECURITY DEFINER routine sd_write' "$T/last.out" && pass "verify: executable SECURITY DEFINER routine caught" || flunk "verify: wrong reason" "$(last)"; }
+q "$R" 'drop function public.sd_write()' >/dev/null
+
+q "$A" 'create database rg_noconn' >/dev/null; q "$A" 'grant connect on database rg_noconn to relay_backup' >/dev/null; q "$A" 'alter database rg_noconn allow_connections false' >/dev/null
+run bash "$HERE/verify-role.sh" && flunk "verify: an inspection that cannot complete must fail" "$(last)" || { grep -q 'rg_noconn: audit could not complete' "$T/last.out" && pass "verify: a database that cannot be inspected fails the check" || flunk "verify: wrong reason" "$(last)"; }
+q "$A" 'alter database rg_noconn allow_connections true' >/dev/null; q "$A" 'drop database rg_noconn' >/dev/null
+
+before="$(q "$A" "select rolpassword from pg_authid where rolname='relay_backup'")"
+q "$R" 'grant insert on events to relay_backup' >/dev/null
+NEWPW="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"; BACKUP_ROLE_PASSWORD="$NEWPW" BACKUP_DATABASE_URL="${BACKUP_DATABASE_URL/:$PW@/:$NEWPW@}" run bash "$HERE/setup-role.sh" && flunk "setup: re-run over an unsafe role must refuse" "$(last)" || {
+  [ "$before" = "$(q "$A" "select rolpassword from pg_authid where rolname='relay_backup'")" ] && grep -q 'nothing was changed' "$T/last.out" \
+    && pass "setup: re-run audits first and refuses without changing anything" || flunk "setup: changed something before refusing" "$(last)"; }
+q "$R" 'revoke insert on events from relay_backup' >/dev/null
+
+q "$A" 'drop owned by relay_backup' >/dev/null 2>&1; psql "$R" -XAtq -c 'drop owned by relay_backup' >/dev/null; q "$A" 'drop role relay_backup' >/dev/null
+q "$R" 'grant insert on messages to public' >/dev/null
+run bash "$HERE/setup-role.sh" && flunk "setup: must fail when verification fails" "$(last)" || {
+  [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && pass "setup: failed verification removes the role's LOGIN" || flunk "setup: role still able to log in after failed verification" "$(last)"; }
+q "$R" 'revoke insert on messages from public' >/dev/null
+run bash "$HERE/setup-role.sh" && pass "setup: re-run after the fix restores the role" || flunk "setup: re-run after fix" "$(last)"
+
+# ======================= backup =======================
+rm -f "$T/hc.log"
+( for i in $(seq 1 200); do q "$R" "insert into events (project_id, payload) values ('p1', '{}')" >/dev/null 2>&1; done ) & W=$!
+if run bash "$HERE/backup.sh"; then pass "backup: succeeds during 200 concurrent inserts"; else flunk "backup: positive run" "$(last)"; fi; wait $W
+B1="$(ls "$T"/r2/nightly/ | head -1)"
+grep -q '/start' "$T/hc.log" && grep -q 'nightly/' "$T/hc.log" && ! grep -q '/fail' "$T/hc.log" && pass "backup: start and success pinged" || flunk "backup: pings" "$(cat "$T/hc.log" 2>/dev/null)"
+[ -s "$T/r2/status/latest-nightly.json" ] && pass "backup: status written outside the locked prefixes" || flunk "backup: no status file"
+
+seqname="$(q "$R" "select pg_get_serial_sequence('messages','seq')")"
+q "$R" "select setval('$seqname', (select max(seq) from messages), false)" >/dev/null
+rm -f "$T/hc.log"; run bash "$HERE/backup.sh" && flunk "backup: is_called=false at max(seq) must fail" "$(last)" || { grep -q 'sequence invariant broken at the source' "$T/last.out" && grep -q '/fail' "$T/hc.log" && pass "backup: next value == max (is_called=false) fails, with /fail" || flunk "backup: wrong reason" "$(last)"; }
+q "$R" "select setval('$seqname', (select max(seq) from messages), true)" >/dev/null
+q "$R" 'create sequence public.loose' >/dev/null; q "$R" 'grant select on sequence public.loose to relay_backup' >/dev/null
+run bash "$HERE/backup.sh" && flunk "backup: unowned sequence must fail" "$(last)" || { grep -q 'not owned by a column' "$T/last.out" && pass "backup: unowned sequence refused as unsupported" || flunk "backup: wrong reason" "$(last)"; }
+q "$R" 'drop sequence public.loose' >/dev/null
+
+rm -f "$T/hc.log"
+BACKUP_TEST_PAUSE_AFTER_SNAPSHOT=6 bash "$HERE/backup.sh" > "$T/kill.log" 2>&1 & P=$!
+for _ in $(seq 1 50); do [ "$(q "$A" "select count(*) from pg_stat_activity where application_name='relay-backup-snapshot'")" = 1 ] && break; sleep 0.2; done
+q "$A" "select pg_terminate_backend(pid) from pg_stat_activity where application_name='relay-backup-snapshot'" >/dev/null
+start=$(date +%s); rc=0; wait $P || rc=$?; took=$(( $(date +%s) - start ))
+sleep 1
+orphans="$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")"
+waiters="$(grep -l 'hold' /proc/[0-9]*/cmdline 2>/dev/null | xargs -r grep -la 'cat' 2>/dev/null | wc -l)"
+[ "$rc" != 0 ] && [ "$took" -le 30 ] && [ "$orphans" = 0 ] && [ "$waiters" = 0 ] && grep -q '/fail' "$T/hc.log" \
+  && pass "backup: killed snapshot holder fails in ${took}s, /fail sent, no orphaned session or process" || flunk "backup: killed holder (rc=$rc took=${took}s sessions=$orphans waiters=$waiters)" "$(cat "$T/kill.log")"
+
+rm -f "$T/hc.log"
+TMPDIR=/nonexistent/x run bash "$HERE/backup.sh" && flunk "backup: init failure must fail" || { grep -q '/fail' "$T/hc.log" && pass "backup: failure before database access still sends /fail" || flunk "backup: init failure sent no /fail" "$(last)"; }
+rm -f "$T/hc.log"
+BACKUP_SIGNING_KEY="$(base64 -w0 "$T/impostor")" run bash "$HERE/backup.sh" && flunk "backup: wrong signing key must refuse" || { grep -q 'does not produce signatures that verify' "$T/last.out" && grep -q '/fail' "$T/hc.log" && pass "backup: signing key not matching the pinned key is refused, with /fail" || flunk "backup: wrong reason" "$(last)"; }
+
+# ======================= restore =======================
+if restore_with "nightly/$B1" drill "$T/r2/nightly/$B1"; then
+  [ "$(q "$TG" 'select count(*) from agent_credentials') $(q "$TG" 'select count(*) from oauth_access_tokens') $(q "$TG" 'select count(*) from oauth_grants')" = "0 0 0" ] \
+    && [ "$(q "$TG" 'select count(*) from drill_meta.verified')" = 1 ] && [ -z "$(ls "$T/r2/drill/")" ] \
+    && pass "restore: drill verified, credentials never committed, marker set, upload removed" || flunk "restore: drill state" "$(last)"
+else flunk "restore: positive drill" "$(last)"; fi
+if [ -n "${SMOKE_CMD:-}" ]; then
+  q "$TG" "insert into oauth_grants values ('gx', 'a1', 'c1'); insert into oauth_access_tokens values ('hx', 'gx')" >/dev/null
+  TARGET_DATABASE_URL="$TG" run bash -c "$SMOKE_CMD"; rc=$?
+  [ "$rc" = 2 ] && grep -q 'copied credential rows remain in oauth_' "$T/last.out" && pass "smoke: refuses with an OAuth credential left (agent_credentials empty)" || flunk "smoke: OAuth credential" "$(last)"
+  q "$TG" "delete from oauth_access_tokens; delete from oauth_grants where grant_id='gx'" >/dev/null
+  TARGET_DATABASE_URL="$TG" run bash -c "$SMOKE_CMD"; rc=$?
+  [ "$rc" != 2 ] && pass "smoke: passes its preconditions on a verified, scrubbed drill (exit $rc)" || flunk "smoke: refused a clean drill" "$(last)"
+else echo "TEST skip smoke cases (SMOKE_CMD not set)"; fi
+
+if restore_with "nightly/$B1" recovery "$T/r2/nightly/$B1"; then
+  [ "$(q "$TG" 'select count(*) from agent_credentials')" = 20 ] && grep -q 'DO NOT reopen access' "$T/last.out" && pass "restore: recovery keeps credentials and blocks reopening" || flunk "restore: recovery state" "$(last)"
+else flunk "restore: positive recovery" "$(last)"; fi
+
+unpack "$T/r2/nightly/$B1"; resign "$T/impostor"
+restore_with "nightly/$B1" drill "$T/x" raw && flunk "restore: archive signed by another key must be refused" "$(last)" || { grep -q 'signature is missing or invalid' "$T/last.out" && [ "$(objects)" = 0 ] && pass "restore: forged archive (correct one-time key, wrong signer) refused; target untouched" || flunk "restore: forged archive" "$(last)"; }
+unpack "$T/r2/nightly/$B1"; rm -f "$T/x/manifest.json.sig"; : > "$T/x/manifest.json.sig"
+restore_with "nightly/$B1" drill "$T/x" raw && flunk "restore: unsigned archive must be refused" "$(last)" || { [ "$(objects)" = 0 ] && pass "restore: unsigned archive refused; target untouched" || flunk "restore: unsigned" "$(last)"; }
+unpack "$T/r2/nightly/$B1"; jq '.counts.agents += 1' "$T/x/manifest.json" > "$T/x/m" && mv "$T/x/m" "$T/x/manifest.json"
+restore_with "nightly/$B1" drill "$T/x" raw && flunk "restore: edited manifest must be refused" "$(last)" || { grep -q 'signature is missing or invalid' "$T/last.out" && pass "restore: manifest edited after signing refused" || flunk "restore: edited manifest" "$(last)"; }
+
+sleep 1; run bash "$HERE/backup.sh" || flunk "backup: second run" "$(last)"
+B2="$(ls "$T"/r2/nightly/ | grep -vxF "$B1" | head -1)"
+restore_with "nightly/$B1" drill "$T/r2/nightly/$B2" && flunk "restore: a different genuine backup must be refused" "$(last)" || { grep -q 'not the selected' "$T/last.out" && [ "$(objects)" = 0 ] && pass "restore: genuine but unselected backup (replay) refused" || flunk "restore: replay" "$(last)"; }
+
+unpack "$T/r2/nightly/$B1"; jq '.counts.events += 1' "$T/x/manifest.json" > "$T/x/m" && mv "$T/x/m" "$T/x/manifest.json"; rm -f "$T/x/manifest.json.sig"; resign "$T/sign"
+restore_with "nightly/$B1" drill "$T/x" raw && flunk "restore: post-restore verification failure must fail" "$(last)" || {
+  [ "$(q "$TG" 'select count(*) from agent_credentials')" = 0 ] && [ "$(q "$TG" "select to_regclass('drill_meta.verified') is null")" = t ] && grep -q 'DRILL TARGET IS NOT VALID' "$T/last.out" \
+    && pass "restore: verification failure after restore leaves no credentials and no drill marker" || flunk "restore: failed verification state" "$(last)"
+  if [ -n "${SMOKE_CMD:-}" ]; then TARGET_DATABASE_URL="$TG" run bash -c "$SMOKE_CMD"; rc=$?
+    [ "$rc" = 2 ] && grep -q 'not marked as a verified drill' "$T/last.out" && pass "smoke: refuses a drill whose verification failed" || flunk "smoke: started on a failed drill" "$(last)"; fi; }
+unpack "$T/r2/nightly/$B1"; jq '.counts.agent_credentials += 1' "$T/x/manifest.json" > "$T/x/m" && mv "$T/x/m" "$T/x/manifest.json"; rm -f "$T/x/manifest.json.sig"; resign "$T/sign"
+restore_with "nightly/$B1" drill "$T/x" raw && flunk "restore: credential count mismatch must fail" "$(last)" || { [ "$(objects)" = 0 ] && pass "restore: failure inside the restore transaction rolls back everything (no credentials committed)" || flunk "restore: partial state after in-transaction failure" "$(last)"; }
+
+fresh_target; q "$TG" 'create function public.f() returns int language sql as $$ select 1 $$' >/dev/null
+TARGET_DATABASE_URL="$TG" RESTORE_MODE=drill RESTORE_BACKUP_KEY="nightly/$B1" RESTORE_WAIT_MIN=1 run bash "$HERE/restore.sh" && flunk "restore: target with a function must be refused" || { grep -q 'not empty' "$T/last.out" && pass "restore: target holding only a function is not empty" || flunk "restore: empty check" "$(last)"; }
+fresh_target; q "$TG" 'select lo_create(0)' >/dev/null
+TARGET_DATABASE_URL="$TG" RESTORE_MODE=drill RESTORE_BACKUP_KEY="nightly/$B1" RESTORE_WAIT_MIN=1 run bash "$HERE/restore.sh" && flunk "restore: target with a large object must be refused" || { grep -q 'not empty' "$T/last.out" && pass "restore: target holding only a large object is not empty" || flunk "restore: empty check (lo)" "$(last)"; }
+
+# ======================= schema normalization =======================
+fresh_target; pg_dump "$R" --schema-only | psql "$TG" -XAtq >/dev/null 2>&1
+q "$TG" "create or replace function public.boilerplate_lookalike() returns text language plpgsql as \$\$
+begin
+-- this comment is inside a body
+SET x = 2;
+  return 'ok';
+end \$\$" >/dev/null
+( source "$HERE/lib.sh"; [ "$(schema_text "$R")" != "$(schema_text "$TG")" ] ) && pass "schema: a change on a SET-like line inside a function body is detected" || flunk "schema: body change hidden by normalization"
+
+echo "TEST SUMMARY $okn ok, $badn failed"
+for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done
+for d in $(q "$A" "select datname from pg_database where datallowconn"); do psql "$(url "$d")" -XAtq -c 'drop owned by relay_backup' >/dev/null 2>&1; done
+q "$A" 'drop role if exists relay_backup' >/dev/null 2>&1
+[ "$badn" = 0 ]
