@@ -18,6 +18,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=age /out/age /out/age-keygen /usr/local/bin/
 COPY lib.sh backup.sh restore.sh verify-role.sh setup-role.sh audit.sql tables.inventory allowed_signers /opt/backup/
+# The regression suite ships with the image so it can be run against a throwaway server in this exact image.
+# It never runs on its own and refuses to start without ADMIN_URL.
+COPY test/regress.sh /opt/backup/test/
 # initdb (used for the in-container verification restore) refuses to run as root.
 USER postgres
 WORKDIR /tmp
