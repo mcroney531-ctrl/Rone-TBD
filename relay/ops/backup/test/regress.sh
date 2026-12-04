@@ -98,7 +98,26 @@ resign() { rm -f "$T/x/manifest.json.sig"; ssh-keygen -Y sign -q -f "$1" -n fs-r
 
 # ======================= role =======================
 reset_cluster
+# Effective ACLs the two PUBLIC revocations touch: every other database, and the large-object creators.
+acl_state() {
+  q "$A" "select coalesce(string_agg(x, ',' order by x), '') from (select d.datname || ':' || a.grantee || ':' || a.privilege_type as x
+            from pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+           where not d.datistemplate and d.datname <> 'rg_relay') s"
+  q "$R" "select coalesce(string_agg(x, ',' order by x), '') from (select p.oid::regprocedure::text || ':' || a.grantee || ':' || a.privilege_type as x
+            from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+           where p.oid in ('lo_create(oid)'::regprocedure, 'lo_creat(integer)'::regprocedure, 'lo_from_bytea(oid,bytea)'::regprocedure)) s"
+}
+BEFORE_ACL="$(acl_state)"
 if run bash "$HERE/setup-role.sh"; then pass "setup: creates the role and verifies it ($(grep -c ' ok ' "$T/last.out") checks ok)"; else flunk "setup: clean server" "$(last)"; fi
+grep -q 'BEFORE login roles' "$T/last.out" && grep -q 'BEFORE database rg_other acl=' "$T/last.out" && grep -q 'BEFORE function lo_create(oid) acl=' "$T/last.out" \
+  && pass "setup: prints the before-state of everything it revokes" || flunk "setup: before-state missing" "$(last)"
+REVERSAL="$(sed -n 's/.*REVERSAL //p' "$T/last.out")"
+[ "$(acl_state)" != "$BEFORE_ACL" ] || flunk "setup: revocations changed nothing"
+psql "$R" -XAtq -v ON_ERROR_STOP=1 -c "$REVERSAL" >/dev/null 2>&1 || flunk "setup: reversal SQL did not apply" "$REVERSAL"
+[ "$(acl_state)" = "$BEFORE_ACL" ] && ! grep -qv -E '^grant (connect on database .* to public|execute on function lo_(create|creat|from_bytea)\(.*\) to public);$' <<<"$REVERSAL" \
+  && pass "setup: printed reversal restores exactly the prior privileges ($(wc -l <<<"$REVERSAL") statements, PUBLIC only)" \
+  || flunk "setup: reversal not exact" "$(sed 's/^/error rev: /' <<<"$REVERSAL" | cat -A; diff <(tr ',' '\n' <<<"$BEFORE_ACL") <(acl_state | tr ',' '\n') | sed 's/^/error diff: /' | head -6)"
+run bash "$HERE/setup-role.sh" || flunk "setup: re-applying after reversal" "$(last)"
 [ "$(q "$O" "select has_database_privilege('relay_backup', 'rg_other', 'CONNECT')")" = f ] && pass "setup: CONNECT to other databases revoked from PUBLIC" || flunk "setup: other-database CONNECT still allowed"
 grep -q "connection refused by privilege" "$T/last.out" && pass "verify: connection to another database actually refused" || flunk "verify: no live connection refusal" "$(last)"
 

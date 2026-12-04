@@ -2,6 +2,8 @@
 
 The relay's production database is backed up nightly to Cloudflare R2, outside Railway. Backups are encrypted to Rone's `age` key, and only Rone can decrypt them, on Rone's PC. Each backup is also **signed** by the backup job, and restore refuses anything the job didn't sign.
 
+**What the signature does and doesn't protect.** It protects against a compromise of the **storage** side: someone holding the R2 token, or anything else able to write objects to the bucket, can't produce an archive restore will accept, can't plant a fake backup in `nightly/`, and can't swap the selected backup for another one. It does **not** protect against a compromise of the **signing environment**: anyone who controls the backup services in Railway (their sealed variables, their code or their deployments) can sign whatever they like. That environment is the same trust domain as the production database itself, so the signature adds no protection there, and it is not described as doing so anywhere.
+
 Rone's key is **post-quantum** (`age1pq1…`, ML-KEM-768 + X25519). Encrypting to it or decrypting with it needs `age` 1.3 or newer, both in the job image (built from source at v1.3.1) and on Rone's PC. The restore job's one-time key is a classic X25519 key, which every version handles. The signature is Ed25519 (not post-quantum); it proves origin, not secrecy.
 
 **Recovery targets** (targets, not guarantees):
@@ -158,6 +160,22 @@ Only after this do you reopen access.
 `verify-role.sh` proves the limits two independent ways, and treats a check that can't complete as a failure:
 - **As the owner, in every database the role can connect to**, an effective-privilege audit (`audit.sql`), which counts grants to PUBLIC: any write privilege on any relation or column (system catalogs included; the one exception is PUBLIC's by-design UPDATE on the `pg_settings` view, which is session-only `SET`), USAGE/UPDATE on any sequence, CREATE on any schema or database, executable SECURITY DEFINER routines, the large-object creators and `lo_compat_privileges`, large objects it owns or can write, foreign servers, anything it owns, default privileges, every relay table readable, and nothing readable in any other database. Plus: no role attributes, and membership in no role at all (so no predefined role such as `pg_write_all_data`).
 - **As the role itself, with the read-only setting switched off**: live INSERT, UPDATE, DELETE and TRUNCATE attempts on every table in `public`, CREATE TABLE and CREATE SCHEMA, large-object creation, and reading password hashes, all of which must be refused by privilege; and an actual connection attempt to every database it has no CONNECT on, which must be refused by privilege.
+
+### Reversing the two PUBLIC revocations
+
+`setup-role.sh` prints, before changing anything, a `BEFORE` line for each database and function it will touch (its exact permission list at that moment) and a `REVERSAL` line for each permission it will take away from PUBLIC. **Keep the `REVERSAL` lines from the first production run** (later runs see the already-revoked state and print none). To undo the hardening, run exactly those lines as the database owner, in the relay database:
+
+```sql
+-- example of what the first run prints on a default Railway server:
+grant connect on database postgres to public;
+grant execute on function lo_create(oid) to public;
+grant execute on function lo_creat(integer) to public;
+grant execute on function lo_from_bytea(oid,bytea) to public;
+```
+
+They re-grant to PUBLIC only what PUBLIC held before, so the result matches the prior effective permissions exactly and nothing broader (`test/regress.sh` applies the printed lines and compares the full permission lists before and after). Never substitute a broader grant (for example `GRANT ALL`), and never grant these to `relay_backup` directly. Reversing them re-opens the paths the role audit checks for, so `verify-role.sh` will then fail; that is expected.
+
+**Assumptions setup checks before revoking** (and refuses if any fails): it connects as a superuser; no other non-superuser login role exists; no non-superuser session is connected to the relay database (the relay connects as the superuser). It also prints which roles and applications are connected, and how many large objects exist, for the record.
 
 **Accepted residuals:** the role can create TEMPORARY tables (they vanish with its session), and can hold a read-only transaction open within its two connections. Neither persists anything.
 

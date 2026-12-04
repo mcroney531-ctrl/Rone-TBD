@@ -4,7 +4,9 @@
 #   BACKUP_ROLE_PASSWORD + BACKUP_DB_HOST/PORT/NAME   read-only role relay_backup, private network (password sealed)
 #   AGE_RECIPIENT        Rone's age PUBLIC key; the job can encrypt, never decrypt
 #   BACKUP_SIGNING_KEY   base64 of the job's OpenSSH ed25519 private key (sealed); its public half is
-#                        pinned in allowed_signers, and restore refuses any manifest it didn't sign
+#                        pinned in allowed_signers, and restore refuses any manifest it didn't sign.
+#                        This protects against a compromised storage side (R2 token, planted objects),
+#                        not against a compromise of these backup services themselves.
 #   R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_ENDPOINT                   (sealed)
 #   HC_PING_URL          healthchecks.io check                              (sealed)
 #   BACKUP_PREFIX        nightly | pre-migration      (both are bucket-locked: no delete, no overwrite)
@@ -70,6 +72,8 @@ select pg_export_snapshot();
 commit;
 SQL
 SNAP_PID=$!
+# setsid takes effect a moment after the fork: wait for it, and fail if the holder never leads its own group.
+for _ in $(seq 1 50); do [ "$(awk '{print $5}' "/proc/$SNAP_PID/stat" 2>/dev/null)" = "$SNAP_PID" ] && break; sleep 0.05; done
 [ "$(awk '{print $5}' "/proc/$SNAP_PID/stat" 2>/dev/null)" = "$SNAP_PID" ] || fail "snapshot holder is not in its own process group"
 for _ in $(seq 1 100); do [ -s "$WORK/snap.out" ] && break; kill -0 "$SNAP_PID" 2>/dev/null || break; sleep 0.1; done
 SNAPSHOT="$(head -1 "$WORK/snap.out")"
