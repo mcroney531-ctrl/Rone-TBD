@@ -209,7 +209,10 @@ BACKUP_DATABASE_URL="postgresql://relay_backup:$PW@[::1/rg_relay" run bash "$HER
   && pass "setup: a URL libpq rejects is refused before any change" || flunk "setup: malformed URL (rc=$rc)" "$(last)"
 # The configured URL's password must be BACKUP_ROLE_PASSWORD exactly: a malformed escape (which setup's own
 # rewritten verifier URL would hide) and a different password are both refused before any change.
-for bad in "%ZZ$PW" "${PW%?}0"; do
+# The second value always differs from PW in its last character (0 becomes 1, anything else becomes 0).
+last_ch="${PW: -1}"; [ "$last_ch" = 0 ] && other="${PW%?}1" || other="${PW%?}0"
+[ "$other" != "$PW" ] || flunk "setup: harness could not build a different password"
+for bad in "%ZZ$PW" "$other"; do
   BACKUP_DATABASE_URL="${BACKUP_DATABASE_URL/:$PW@/:$bad@}" run bash "$HERE/setup-role.sh"; rc=$?
   [ "$rc" = 2 ] && grep -q 'exactly BACKUP_ROLE_PASSWORD' "$T/last.out" && grep -q 'SETUP RESULT: REFUSED' "$T/last.out" \
     && [ "$before" = "$(acl_state)|$(q "$A" "select rolcanlogin::text || rolpassword from pg_authid where rolname='relay_backup'")" ] \
@@ -280,7 +283,10 @@ storm_bad=""; rm -f "$T/storm.summary"
 # and the exit handler).
 t0=$(date +%s%N); run bash "$HERE/setup-role.sh" || flunk "setup: timing run" "$(last)"; D=$(( ($(date +%s%N) - t0) / 1000000 ))
 delays="$(awk -v d="$D" 'BEGIN { for (f = 0.05; f < 1; f += 0.1) printf "%.3f ", d * f / 1000; for (m = 400; m >= 0; m -= 40) printf "%.3f ", (d - m) / 1000 }')"
+# Everything a REFUSED run must leave unchanged: ACLs, LOGIN, the password hash, sessions.
+role_state() { printf '%s|%s|%s' "$(acl_state)" "$(q "$A" "select rolcanlogin::text || ':' || coalesce(rolpassword, '') from pg_authid where rolname='relay_backup'")" "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")"; }
 for delay in $delays; do
+  before_state="$(role_state)"
   bash "$HERE/setup-role.sh" > "$T/storm.out" 2>&1 & S=$!
   sleep "$delay"
   for _ in $(seq 1 400); do kill -TERM $S 2>/dev/null || break; sleep 0.05; done
@@ -289,8 +295,8 @@ for delay in $delays; do
   login="$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")"; sess="$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")"
   case "$res" in
     "SETUP RESULT: VERIFIED") ok=0; [ "$login" = t ] && psql "$BACKUP_DATABASE_URL" -XAtqc 'select 1' >/dev/null 2>&1 && ok=1 ;;
-    "SETUP RESULT: LOCKED OUT"*|"SETUP RESULT: REFUSED"*) ok=0; [ "$login" != t ] && [ "$sess" = 0 ] && ok=1
-       [ "$res" = "SETUP RESULT: REFUSED" ] && [ "$login" = t ] && ok=1 ;;   # refused before any change: unchanged
+    "SETUP RESULT: LOCKED OUT"*) ok=0; [ "$login" != t ] && [ "$sess" = 0 ] && ok=1 ;;
+    "SETUP RESULT: REFUSED"*) ok=0; [ "$(role_state)" = "$before_state" ] && ok=1 ;;   # refused before any change: everything unchanged
     *) ok=0 ;;
   esac
   [ "$n" = 1 ] && [ "$ok" = 1 ] || storm_bad="$storm_bad delay=$delay results=$n '$res' login=$login sessions=$sess;"
