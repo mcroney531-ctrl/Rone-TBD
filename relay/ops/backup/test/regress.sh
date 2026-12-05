@@ -293,27 +293,30 @@ role_state() {
   sess="$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" && [[ "$sess" =~ ^[0-9]+$ ]] || return 1
   printf '%s|%s|%s' "$acl" "$login" "$sess"
 }
-role_state >/dev/null || flunk "setup: harness cannot read the role state before the storm"
-for delay in $delays; do
-  before_state="$(role_state)" || before_state="UNREADABLE-before"
-  bash "$HERE/setup-role.sh" > "$T/storm.out" 2>&1 & S=$!
-  sleep "$delay"
-  for _ in $(seq 1 400); do kill -TERM $S 2>/dev/null || break; sleep 0.05; done
-  wait $S 2>/dev/null
-  n="$(grep -c 'SETUP RESULT:' "$T/storm.out")"; res="$(grep -o 'SETUP RESULT: [A-Z ]*' "$T/storm.out" | head -1)"
-  login="$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")"; sess="$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")"
-  case "$res" in
-    "SETUP RESULT: VERIFIED") ok=0; [ "$login" = t ] && psql "$BACKUP_DATABASE_URL" -XAtqc 'select 1' >/dev/null 2>&1 && ok=1 ;;
-    "SETUP RESULT: LOCKED OUT"*) ok=0; [ "$login" != t ] && [ "$sess" = 0 ] && ok=1 ;;
-    "SETUP RESULT: REFUSED"*) ok=0; after_state="$(role_state)" || after_state="UNREADABLE-after"
-       [ "$before_state" != "UNREADABLE-before" ] && [ "$after_state" = "$before_state" ] && ok=1 ;;   # refused before any change: everything unchanged
-    *) ok=0 ;;
-  esac
-  [ "$n" = 1 ] && [ "$ok" = 1 ] || storm_bad="$storm_bad delay=$delay results=$n '$res' login=$login sessions=$sess;"
-  echo "$delay ${res#SETUP RESULT: }" >> "$T/storm.summary"
-done
-[ -z "$storm_bad" ] && pass "setup: signal storm at $(wc -l < "$T/storm.summary") points across a ${D} ms run: always exactly one SETUP RESULT, and the role's state matches it ($(cut -d' ' -f2 "$T/storm.summary" | sort | uniq -c | awk '{printf "%s %s; ", $1, $2}'))" \
-  || flunk "setup: signal storm:$storm_bad" "$(cat "$T/storm.out")"
+if ! role_state >/dev/null; then
+  flunk "setup: harness cannot read the role state before the storm (storm not run)"
+else
+  for delay in $delays; do
+    before_state="$(role_state)" || before_state="UNREADABLE-before"
+    bash "$HERE/setup-role.sh" > "$T/storm.out" 2>&1 & S=$!
+    sleep "$delay"
+    for _ in $(seq 1 400); do kill -TERM $S 2>/dev/null || break; sleep 0.05; done
+    wait $S 2>/dev/null
+    n="$(grep -c 'SETUP RESULT:' "$T/storm.out")"; res="$(grep -o 'SETUP RESULT: [A-Z ]*' "$T/storm.out" | head -1)"
+    login="$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")"; sess="$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")"
+    case "$res" in
+      "SETUP RESULT: VERIFIED") ok=0; [ "$login" = t ] && psql "$BACKUP_DATABASE_URL" -XAtqc 'select 1' >/dev/null 2>&1 && ok=1 ;;
+      "SETUP RESULT: LOCKED OUT"*) ok=0; [ "$login" != t ] && [ "$sess" = 0 ] && ok=1 ;;
+      "SETUP RESULT: REFUSED"*) ok=0; after_state="$(role_state)" || after_state="UNREADABLE-after"
+         [ "$before_state" != "UNREADABLE-before" ] && [ "$after_state" = "$before_state" ] && ok=1 ;;   # refused before any change: everything unchanged
+      *) ok=0 ;;
+    esac
+    [ "$n" = 1 ] && [ "$ok" = 1 ] || storm_bad="$storm_bad delay=$delay results=$n '$res' login=$login sessions=$sess;"
+    echo "$delay ${res#SETUP RESULT: }" >> "$T/storm.summary"
+  done
+  [ -z "$storm_bad" ] && pass "setup: signal storm at $(wc -l < "$T/storm.summary") points across a ${D} ms run: always exactly one SETUP RESULT, and the role's state matches it ($(cut -d' ' -f2 "$T/storm.summary" | sort | uniq -c | awk '{printf "%s %s; ", $1, $2}'))" \
+    || flunk "setup: signal storm:$storm_bad" "$(cat "$T/storm.out")"
+fi
 run bash "$HERE/setup-role.sh" || flunk "setup: re-run after the signal storm" "$(last)"
 
 # Two sessions: an uncommitted GRANT is in flight when setup starts. Setup must wait for it (catalog
