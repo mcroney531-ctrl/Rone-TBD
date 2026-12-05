@@ -114,7 +114,7 @@ reset_cluster
 acl_state() {
   q "$A" "select coalesce(string_agg(x, ',' order by x), '') from (select d.datname || ':' || a.grantee || ':' || a.grantor || ':' || a.privilege_type || ':' || a.is_grantable as x
             from pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
-           where d.datname <> 'rg_relay') s"
+           where d.datname <> 'rg_relay') s" || return 1
   q "$R" "select coalesce(string_agg(x, ',' order by x), '') from (select p.oid::regprocedure::text || ':' || a.grantee || ':' || a.grantor || ':' || a.privilege_type || ':' || a.is_grantable as x
             from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
            where p.oid in ('lo_create(oid)'::regprocedure, 'lo_creat(integer)'::regprocedure, 'lo_from_bytea(oid,bytea)'::regprocedure)) s"
@@ -284,9 +284,18 @@ storm_bad=""; rm -f "$T/storm.summary"
 t0=$(date +%s%N); run bash "$HERE/setup-role.sh" || flunk "setup: timing run" "$(last)"; D=$(( ($(date +%s%N) - t0) / 1000000 ))
 delays="$(awk -v d="$D" 'BEGIN { for (f = 0.05; f < 1; f += 0.1) printf "%.3f ", d * f / 1000; for (m = 400; m >= 0; m -= 40) printf "%.3f ", (d - m) / 1000 }')"
 # Everything a REFUSED run must leave unchanged: ACLs, LOGIN, the password hash, sessions.
-role_state() { printf '%s|%s|%s' "$(acl_state)" "$(q "$A" "select rolcanlogin::text || ':' || coalesce(rolpassword, '') from pg_authid where rolname='relay_backup'")" "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")"; }
+# Fails (status 1, no output) if any query fails or returns nothing, so a failed read can never compare
+# equal to another failed read.
+role_state() {
+  local acl login sess
+  acl="$(acl_state)" && [ "$(wc -l <<<"$acl")" = 2 ] || return 1
+  login="$(q "$A" "select rolcanlogin::text || ':' || coalesce(rolpassword, '') from pg_authid where rolname='relay_backup'")" && [ -n "$login" ] || return 1
+  sess="$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" && [[ "$sess" =~ ^[0-9]+$ ]] || return 1
+  printf '%s|%s|%s' "$acl" "$login" "$sess"
+}
+role_state >/dev/null || flunk "setup: harness cannot read the role state before the storm"
 for delay in $delays; do
-  before_state="$(role_state)"
+  before_state="$(role_state)" || before_state="UNREADABLE-before"
   bash "$HERE/setup-role.sh" > "$T/storm.out" 2>&1 & S=$!
   sleep "$delay"
   for _ in $(seq 1 400); do kill -TERM $S 2>/dev/null || break; sleep 0.05; done
@@ -296,7 +305,8 @@ for delay in $delays; do
   case "$res" in
     "SETUP RESULT: VERIFIED") ok=0; [ "$login" = t ] && psql "$BACKUP_DATABASE_URL" -XAtqc 'select 1' >/dev/null 2>&1 && ok=1 ;;
     "SETUP RESULT: LOCKED OUT"*) ok=0; [ "$login" != t ] && [ "$sess" = 0 ] && ok=1 ;;
-    "SETUP RESULT: REFUSED"*) ok=0; [ "$(role_state)" = "$before_state" ] && ok=1 ;;   # refused before any change: everything unchanged
+    "SETUP RESULT: REFUSED"*) ok=0; after_state="$(role_state)" || after_state="UNREADABLE-after"
+       [ "$before_state" != "UNREADABLE-before" ] && [ "$after_state" = "$before_state" ] && ok=1 ;;   # refused before any change: everything unchanged
     *) ok=0 ;;
   esac
   [ "$n" = 1 ] && [ "$ok" = 1 ] || storm_bad="$storm_bad delay=$delay results=$n '$res' login=$login sessions=$sess;"
