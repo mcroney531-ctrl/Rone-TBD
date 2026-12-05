@@ -24,7 +24,10 @@
 #   4. verify (verify-role.sh), then install the real password.
 # Every run ends with exactly one "SETUP RESULT:" line: VERIFIED, REFUSED (nothing changed), LOCKED OUT, or
 # LOCKOUT FAILED (with the commands to run by hand). Intermediate "lockout:" lines are not a
-# result. No "SETUP RESULT:" line means the run was killed outright: disable the role by hand (RUNBOOK).
+# result. No "SETUP RESULT:" line means the run did not finish normally (killed outright, host failure, or
+# anything else that stopped the shell before its exit handler): treat the role's state as unknown and
+# disable it by hand (RUNBOOK). INT/TERM/HUP do not end the run abruptly: they stop it at the next
+# checkpoint, through the exit handler, which then reports normally.
 # Every configuration check runs before the first change. From the first change on, an EXIT trap guarantees
 # that ANY failure or interruption (refusal, rolled-back transaction, failed verification, failed password
 # install, signal) ends with LOGIN removed, every relay_backup session terminated and the result confirmed.
@@ -51,25 +54,33 @@ lockout() { # NOLOGIN, then terminate and recount over two seconds; logs the con
   if [ "$left" = 0 ]; then log "lockout: $ROLE can no longer log in and no $ROLE session remains (confirmed over 2 s)"
   else log "lockout INCOMPLETE: $ROLE can no longer log in, but $left $ROLE session(s) are still present"; return 1; fi
 }
+# Signals: INT/TERM/HUP only set a flag (the handler is one assignment, so a repeated signal is harmless at
+# any moment, including inside on_exit). Setup stops at the next checkpoint, which exits through on_exit.
+# Every result line, success included, is printed by on_exit, so all outcomes share one reporting path.
+SIGNALLED=""
+trap 'SIGNALLED=1' INT TERM HUP
+checkpoint() { [ -z "$SIGNALLED" ] || { log "stopping: a signal was received"; exit 130; }; }
 on_exit() {
-  local rc=$?
-  # Cleanup must not itself be interruptible: further INT/TERM/HUP are ignored from here to the end.
+  local rc="$1"
+  # From here on the signals are ignored outright (and so by every command cleanup runs).
   trap '' INT TERM HUP; trap - EXIT
-  if [ "$ARMED" = 1 ] && [ "$VERIFIED" != 1 ]; then
+  if [ "$VERIFIED" = 1 ]; then
+    log "verified: the real password is now installed; until this moment only setup's verifier could log in"
+    log "SETUP RESULT: VERIFIED"; rc=0
+  elif [ "$ARMED" = 1 ]; then
     if lockout; then
       log "SETUP RESULT: LOCKED OUT. $ROLE cannot log in with any password and no $ROLE session remains. Fix the reported problem, then re-run setup."
     else
       log "SETUP RESULT: LOCKOUT FAILED. As the owner, run now: alter role $ROLE nologin; then terminate its sessions: select pg_terminate_backend(pid) from pg_stat_activity where usename = '$ROLE';"
     fi
     [ "$rc" != 0 ] || rc=1
-  elif [ "$VERIFIED" != 1 ]; then
+  else
     log "SETUP RESULT: REFUSED. Nothing was changed."
     [ "$rc" != 0 ] || rc=1
   fi
   exit "$rc"
 }
-trap on_exit EXIT
-trap 'exit 130' INT TERM HUP
+trap 'on_exit $?' EXIT
 for v in OWNER_DATABASE_URL BACKUP_ROLE_PASSWORD; do [ -n "${!v:-}" ] || { log "SETUP refused: $v is not set"; exit 2; }; done
 [[ "$BACKUP_ROLE_PASSWORD" =~ ^[0-9a-f]{40,}$ ]] || { log "SETUP refused: BACKUP_ROLE_PASSWORD must be at least 40 lowercase hex characters"; exit 2; }
 O="$OWNER_DATABASE_URL"
@@ -81,14 +92,15 @@ TEMP_PW="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 # The verifier's URL is the configured backup URL with the throwaway password. Built (and refused if it
 # can't be) before anything changes.
 REAL_URL="$(backup_url)"; VERIFY_URL_TEMP=""
-if [[ "$REAL_URL" =~ ^(postgres(ql)?://relay_backup:)[^@/?#]+(@[^#]*)$ ]]; then
-  VERIFY_URL_TEMP="${BASH_REMATCH[1]}$TEMP_PW${BASH_REMATCH[3]}"
+if [[ "$REAL_URL" =~ ^(postgres(ql)?://relay_backup:)([^@/?#]+)(@[^#]*)$ ]] && [ "${BASH_REMATCH[3]}" = "$BACKUP_ROLE_PASSWORD" ]; then
+  VERIFY_URL_TEMP="${BASH_REMATCH[1]}$TEMP_PW${BASH_REMATCH[4]}"
   [[ "$VERIFY_URL_TEMP" =~ [?\&]password= ]] && VERIFY_URL_TEMP=""
 fi
-[ -n "$VERIFY_URL_TEMP" ] || { log "SETUP refused: BACKUP_DATABASE_URL must have the form postgresql://relay_backup:<password>@host[:port]/db[?options], password in the URL's user part only (nothing was changed)"; exit 2; }
-# libpq itself must accept the verifier URL and reach the server (pg_isready parses it exactly as psql will,
-# and needs no login), so a URL the shape check lets through but libpq rejects fails here, not after changes.
-pg_isready -q -t 15 -d "$VERIFY_URL_TEMP" 2>/dev/null \
+[ -n "$VERIFY_URL_TEMP" ] || { log "SETUP refused: BACKUP_DATABASE_URL must have the form postgresql://relay_backup:<password>@host[:port]/db[?options], where <password> is exactly BACKUP_ROLE_PASSWORD, in the URL's user part only (nothing was changed)"; exit 2; }
+# libpq itself must accept both the configured URL (what the backup job will use) and the verifier URL, and
+# reach the server (pg_isready parses them exactly as psql will, and needs no login), so a URL the shape
+# check lets through but libpq rejects fails here, not after changes.
+pg_isready -q -t 15 -d "$REAL_URL" 2>/dev/null && pg_isready -q -t 15 -d "$VERIFY_URL_TEMP" 2>/dev/null \
   || { log "SETUP refused: BACKUP_DATABASE_URL is not a valid connection URL for libpq, or its server is not reachable (nothing was changed)"; exit 2; }
 LO_FUNCS="'lo_create(oid)'::regprocedure, 'lo_creat(integer)'::regprocedure, 'lo_from_bytea(oid,bytea)'::regprocedure"
 
@@ -104,6 +116,7 @@ ours="$(psql "$O" -XAtq -c "select count(*) from pg_stat_activity where usename 
 log "BEFORE login roles: $(psql "$O" -XAtq -c "select string_agg(rolname || case when rolsuper then ' (superuser)' else '' end, ', ' order by rolname) from pg_roles where rolcanlogin")"
 log "BEFORE sessions on this database: $(psql "$O" -XAtq -c "select coalesce(string_agg(distinct coalesce(a.usename, '?') || coalesce('/' || nullif(a.application_name, ''), ''), ', '), 'none') from pg_stat_activity a where a.datname = current_database() and a.pid <> pg_backend_pid()")"
 log "BEFORE large objects in this database: $(psql "$O" -XAtq -c 'select count(*) from pg_largeobject_metadata')"
+checkpoint
 
 
 # ---------- 2. existing role: lock it out, then audit it ----------
@@ -111,6 +124,7 @@ if [ "$(psql "$O" -XAtq -c "select count(*) from pg_roles where rolname = '$ROLE
   ARMED=1
   log "role $ROLE exists: disabling its login before anything else changes"
   lockout || exit 1
+  checkpoint
   log "auditing $ROLE before any other change"
   pre=""; rc=0; home_db="$(psql "$O" -XAtq -c 'select current_database()')"
   mapfile -d '' -t dbs < <(psql "$O" -XAtq -0 -c "select datname from pg_database where datallowconn order by datname")
@@ -204,6 +218,7 @@ select format('revoke connect on database %I from public', datname)
   from pg_database where datname <> current_database() \gexec
 SQL
 }
+checkpoint
 ARMED=1
 for attempt in 1 2 3; do
   rc=0; out="$(apply_tx)" || rc=$?
@@ -215,14 +230,15 @@ for attempt in 1 2 3; do
 done
 while IFS= read -r line; do [ -n "$line" ] && log "$line"; done <<<"$out"
 log "role $ROLE created or updated in database $(psql "$O" -XAtq -c 'select current_database()') (one transaction)"
+checkpoint
 
 # ---------- 4. verify (as the role, with the throwaway password); then install the real password ----------
 # Only setup's verifier knows the throwaway password; it has exited before anything below runs.
 rc=0; BACKUP_DATABASE_URL="$VERIFY_URL_TEMP" bash "$BACKUP_HOME/verify-role.sh" || rc=$?
-[ "$rc" = 0 ] || { log "verification FAILED: fix the reported grants, then re-run setup"; exit 1; }
+[ "$rc" = 0 ] || { checkpoint; log "verification FAILED: fix the reported grants, then re-run setup"; exit 1; }
+checkpoint
 psql "$O" -XAtq -v ON_ERROR_STOP=1 -v pw="$BACKUP_ROLE_PASSWORD" >/dev/null <<'SQL' || { log "SETUP FAILED: verified, but the real password could not be installed"; exit 1; }
 select format('alter role relay_backup password %L', :'pw') \gexec
 SQL
-VERIFIED=1
-log "verified: the real password is now installed; until this moment only setup's verifier could log in"
-log "SETUP RESULT: VERIFIED"
+VERIFIED=1   # no checkpoint after this: from here the run can only end as VERIFIED (printed by on_exit)
+exit 0

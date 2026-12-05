@@ -207,6 +207,15 @@ BACKUP_DATABASE_URL="${BACKUP_DATABASE_URL/:$PW@/@}" run bash "$HERE/setup-role.
 BACKUP_DATABASE_URL="postgresql://relay_backup:$PW@[::1/rg_relay" run bash "$HERE/setup-role.sh"; rc=$?
 [ "$rc" = 2 ] && grep -q 'not a valid connection URL for libpq' "$T/last.out" && [ "$before" = "$(acl_state)|$(q "$A" "select rolcanlogin::text || rolpassword from pg_authid where rolname='relay_backup'")" ] \
   && pass "setup: a URL libpq rejects is refused before any change" || flunk "setup: malformed URL (rc=$rc)" "$(last)"
+# The configured URL's password must be BACKUP_ROLE_PASSWORD exactly: a malformed escape (which setup's own
+# rewritten verifier URL would hide) and a different password are both refused before any change.
+for bad in "%ZZ$PW" "${PW%?}0"; do
+  BACKUP_DATABASE_URL="${BACKUP_DATABASE_URL/:$PW@/:$bad@}" run bash "$HERE/setup-role.sh"; rc=$?
+  [ "$rc" = 2 ] && grep -q 'exactly BACKUP_ROLE_PASSWORD' "$T/last.out" && grep -q 'SETUP RESULT: REFUSED' "$T/last.out" \
+    && [ "$before" = "$(acl_state)|$(q "$A" "select rolcanlogin::text || rolpassword from pg_authid where rolname='relay_backup'")" ] \
+    || { flunk "setup: URL password not matching BACKUP_ROLE_PASSWORD ($bad, rc=$rc)" "$(last)"; bad=fail; break; }
+done
+[ "$bad" = fail ] || pass "setup: a URL whose password is malformed or differs from BACKUP_ROLE_PASSWORD is refused before any change"
 
 q "$A" 'drop owned by relay_backup' >/dev/null 2>&1; psql "$R" -XAtq -c 'drop owned by relay_backup' >/dev/null; q "$A" 'drop role relay_backup' >/dev/null
 q "$R" 'grant insert on messages to public' >/dev/null
@@ -251,15 +260,45 @@ real_pw_works() { # LOGIN switched on only for the probe: does the real password
 }
 bash "$HERE/setup-role.sh" > "$T/term.out" 2>&1 & S=$!
 seen=0; for _ in $(seq 1 600); do grep -q 'created or updated' "$T/term.out" && { seen=1; break; }; sleep 0.05; done
-kill -TERM $S 2>/dev/null
+killed=0; kill -TERM $S && killed=1
 for _ in $(seq 1 100); do kill -0 $S 2>/dev/null || break; kill -TERM $S 2>/dev/null; sleep 0.1; done
 rc=0; wait $S || rc=$?
 cp "$T/term.out" "$T/last.out"
-[ "$seen" = 1 ] && [ "$rc" != 0 ] && [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" = 0 ] \
+# The stop must come from the signal (exit 130 at a checkpoint), not from verification failing on its own.
+[ "$seen" = 1 ] && [ "$killed" = 1 ] && [ "$rc" = 130 ] && grep -q 'stopping: a signal was received' "$T/last.out" && ! grep -q 'verification FAILED' "$T/last.out" && [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" = 0 ] \
   && grep -q 'SETUP RESULT: LOCKED OUT' "$T/last.out" && [ "$(grep -c 'SETUP RESULT:' "$T/last.out")" = 1 ] && ! real_pw_works \
   && pass "setup: SIGTERM after the transaction committed, repeated during cleanup, leaves LOGIN off, no session, and the real password not installed (checked live)" \
-  || flunk "setup: interrupted setup (marker seen=$seen, rc=$rc)" "$(last)"
+  || flunk "setup: interrupted setup (marker seen=$seen, signalled=$killed, rc=$rc)" "$(last)"
 run bash "$HERE/setup-role.sh" || flunk "setup: re-run after interruption" "$(last)"
+
+# Signal storm: TERM every 50 ms, starting at a different point of each run (configuration checks, lockout,
+# pre-audit, transaction, verification, password install, exit handler). Whatever the timing, every run
+# must end with exactly one SETUP RESULT line, and the database must match it: VERIFIED leaves the role
+# usable with the real password; anything else leaves LOGIN off and no session.
+storm_bad=""; rm -f "$T/storm.summary"
+# Spread the start points over a clean run's duration, with extra points at its very end (password install
+# and the exit handler).
+t0=$(date +%s%N); run bash "$HERE/setup-role.sh" || flunk "setup: timing run" "$(last)"; D=$(( ($(date +%s%N) - t0) / 1000000 ))
+delays="$(awk -v d="$D" 'BEGIN { for (f = 0.05; f < 1; f += 0.1) printf "%.3f ", d * f / 1000; for (m = 400; m >= 0; m -= 40) printf "%.3f ", (d - m) / 1000 }')"
+for delay in $delays; do
+  bash "$HERE/setup-role.sh" > "$T/storm.out" 2>&1 & S=$!
+  sleep "$delay"
+  for _ in $(seq 1 400); do kill -TERM $S 2>/dev/null || break; sleep 0.05; done
+  wait $S 2>/dev/null
+  n="$(grep -c 'SETUP RESULT:' "$T/storm.out")"; res="$(grep -o 'SETUP RESULT: [A-Z ]*' "$T/storm.out" | head -1)"
+  login="$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")"; sess="$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")"
+  case "$res" in
+    "SETUP RESULT: VERIFIED") ok=0; [ "$login" = t ] && psql "$BACKUP_DATABASE_URL" -XAtqc 'select 1' >/dev/null 2>&1 && ok=1 ;;
+    "SETUP RESULT: LOCKED OUT"*|"SETUP RESULT: REFUSED"*) ok=0; [ "$login" != t ] && [ "$sess" = 0 ] && ok=1
+       [ "$res" = "SETUP RESULT: REFUSED" ] && [ "$login" = t ] && ok=1 ;;   # refused before any change: unchanged
+    *) ok=0 ;;
+  esac
+  [ "$n" = 1 ] && [ "$ok" = 1 ] || storm_bad="$storm_bad delay=$delay results=$n '$res' login=$login sessions=$sess;"
+  echo "$delay ${res#SETUP RESULT: }" >> "$T/storm.summary"
+done
+[ -z "$storm_bad" ] && pass "setup: signal storm at $(wc -l < "$T/storm.summary") points across a ${D} ms run: always exactly one SETUP RESULT, and the role's state matches it ($(cut -d' ' -f2 "$T/storm.summary" | sort | uniq -c | awk '{printf "%s %s; ", $1, $2}'))" \
+  || flunk "setup: signal storm:$storm_bad" "$(cat "$T/storm.out")"
+run bash "$HERE/setup-role.sh" || flunk "setup: re-run after the signal storm" "$(last)"
 
 # Two sessions: an uncommitted GRANT is in flight when setup starts. Setup must wait for it (catalog
 # locks), then read and revoke the same committed state, so its printed reversal matches what it removed.
