@@ -92,11 +92,11 @@ grep -v "ONE-TIME PUBLIC KEY" "$K/restore.log" | sed 's/^/E2E restore | /'
 TGT_COUNTS="$(counts "$TGT")" || die "could not count target rows"
 MARKER="$(psql "$TGT" -XAtqc 'select count(*) from drill_meta.verified')" || die "no drill marker"
 log "target rows after drill: $(jq -c . <<<"$TGT_COUNTS"), marker=$MARKER"
-# Credential tables must be empty; every other table must match the source exactly.
+# Credential tables must be empty; every other table's row count must match the source.
 EXPECTED="$(jq -c --argjson c "$CRED" 'with_entries(if (.key as $k | $c | index($k)) then .value = 0 else . end)' <<<"$SRC_COUNTS")"
 [ "$(jq -S . <<<"$TGT_COUNTS")" = "$(jq -S . <<<"$EXPECTED")" ] \
   || die "target differs from expectation: $(jq -c -n --argjson a "$EXPECTED" --argjson b "$TGT_COUNTS" '[($a + $b) | keys[] as $k | select($a[$k] != $b[$k]) | {($k): [$a[$k], $b[$k]]}]')"
-log "every credential table empty, every data table equal to the source"
+log "every credential table empty, every data table's row count equal to the source (a row-count comparison; the restored data itself comes from a dump whose checksum restore.sh verified against the signed manifest)"
 [ "$MARKER" = 1 ] || die "drill marker missing"
 rm -rf "$K"
 log "PASS (ready for smoke)"

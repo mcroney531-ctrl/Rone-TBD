@@ -198,12 +198,21 @@ q "$R" 'revoke insert on events from relay_backup' >/dev/null
 
 q "$A" 'drop owned by relay_backup' >/dev/null 2>&1; psql "$R" -XAtq -c 'drop owned by relay_backup' >/dev/null; q "$A" 'drop role relay_backup' >/dev/null
 q "$R" 'grant insert on messages to public' >/dev/null
-( for _ in $(seq 1 200); do psql "$BACKUP_DATABASE_URL" -XAtq -c 'select pg_sleep(30)' >/dev/null 2>&1 && break; sleep 0.05; done ) & S=$!
+# A client holding the real backup credentials keeps trying to connect and write while setup runs against
+# a database with a planted PUBLIC INSERT grant. It must never get in: the real password is installed only
+# after verification passes, and here verification fails.
+rm -f "$T/intruder.ok"
+( for _ in $(seq 1 300); do
+    psql "$BACKUP_DATABASE_URL" -XAtq -c "set default_transaction_read_only = off" -c "insert into messages (body) values ('{\"intruder\": true}')" >/dev/null 2>&1 && echo in >> "$T/intruder.ok"
+    sleep 0.03
+  done ) & S=$!
 run bash "$HERE/setup-role.sh" && flunk "setup: must fail when verification fails" "$(last)" || {
-  sleep 1
+  kill $S 2>/dev/null; wait $S 2>/dev/null
   [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" = 0 ] \
-    && grep -q 'no relay_backup session remains (confirmed)' "$T/last.out" \
-    && pass "setup: failed verification removes LOGIN and terminates the role's live sessions" || flunk "setup: role still usable after failed verification" "$(last)"; }
+    && grep -q 'no relay_backup session remains (confirmed' "$T/last.out" \
+    && [ ! -s "$T/intruder.ok" ] && [ "$(q "$R" "select count(*) from messages where body ? 'intruder'")" = 0 ] \
+    && pass "setup: a client with the real credentials never gets in while the role is unverified (0 connections, 0 writes); failed verification leaves LOGIN off and no session" \
+    || flunk "setup: role usable before or after failed verification (intruder connections: $(wc -l < "$T/intruder.ok" 2>/dev/null || echo 0))" "$(last)"; }
 kill $S 2>/dev/null; wait $S 2>/dev/null
 q "$R" 'revoke insert on messages from public' >/dev/null
 run bash "$HERE/setup-role.sh" && pass "setup: re-run after the fix restores the role" || flunk "setup: re-run after fix" "$(last)"
@@ -338,6 +347,11 @@ q "$TG" "comment on table agents is 'line one
 SET x = 2;
 end'" >/dev/null
 ( source "$HERE/lib.sh"; [ "$(schema_text "$R")" != "$(schema_text "$TG")" ] ) && pass "schema: a SET-like line inside a multi-line string literal is compared, not dropped" || flunk "schema: string-literal change hidden"
+
+mkdir -p "$T/stub" && printf '#!/bin/sh\ncat "$STUB_DUMP"\n' > "$T/stub/pg_dump" && chmod +x "$T/stub/pg_dump"
+printf '%s\n' 'CREATE TABLE public.a$b$ (x integer);' 'SET search_path = public;' > "$T/ident.sql"
+( source "$HERE/lib.sh"; PATH="$T/stub:$PATH" STUB_DUMP="$T/ident.sql" schema_text x | grep -q '^SET' ) \
+  && flunk "schema: an identifier like a\$b\$ opened a body" || pass "schema: an identifier like a\$b\$ is not a dollar-quote delimiter"
 
 echo "TEST SUMMARY $okn ok, $badn failed"
 for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done
