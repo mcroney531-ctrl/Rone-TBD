@@ -62,6 +62,12 @@ begin
 SET x = 1;
   return 'ok';
 end $$;
+-- A different $tag$ inside a body (in a string) must not end the body for the normalizer.
+create function public.nested_tag() returns void language plpgsql as $function$
+begin
+  perform '$other$';
+SET search_path = public;
+end $function$;
 insert into agents (agent_id) select 'a' || g from generate_series(1, 20) g;
 insert into agent_credentials (agent_id, token_hash) select 'a' || g, md5(g::text) from generate_series(1, 20) g;
 insert into projects values ('p1', 'one');
@@ -79,9 +85,10 @@ objects() { q "$TG" "select (select count(*) from pg_class c join pg_namespace n
 fresh_target() { q "$A" 'drop database if exists rg_target with (force)' >/dev/null; q "$A" 'create database rg_target' >/dev/null; }
 
 # Simulates Rone's PC: decrypt a backup with the owner key, re-encrypt it to the restore job's one-time key.
-handoff() { # handoff <restore log> <backup file or archive dir> [raw]
+handoff() { # handoff <restore log> <backup file or archive dir> [raw]   (BEFORE_UPLOAD: optional command)
   local log="$1" src="$2" otk obj
   for _ in $(seq 1 100); do grep -q "UPLOAD AS" "$log" 2>/dev/null && break; sleep 0.2; done
+  [ -z "${BEFORE_UPLOAD:-}" ] || eval "$BEFORE_UPLOAD"
   otk="$(grep -o 'age1[0-9a-z]*' "$log" | head -1)"; obj="$(grep -o 'drill/restore-[^ ]*' "$log" | head -1)"
   if [ "${3:-}" = raw ]; then tar -C "$src" -cf - manifest.json manifest.json.sig schema.sql data.dump | age -r "$otk" -o "$T/r2/$obj"
   else age -d -i "$T/owner.key" "$src" | age -r "$otk" -o "$T/r2/$obj"; fi
@@ -98,12 +105,13 @@ resign() { rm -f "$T/x/manifest.json.sig"; ssh-keygen -Y sign -q -f "$1" -n fs-r
 
 # ======================= role =======================
 reset_cluster
-# Effective ACLs the two PUBLIC revocations touch: every other database, and the large-object creators.
+# Full ACL items (grantee, grantor, privilege, grant option) the PUBLIC revocations touch: every other
+# database, template databases included, and the large-object creators.
 acl_state() {
-  q "$A" "select coalesce(string_agg(x, ',' order by x), '') from (select d.datname || ':' || a.grantee || ':' || a.privilege_type as x
+  q "$A" "select coalesce(string_agg(x, ',' order by x), '') from (select d.datname || ':' || a.grantee || ':' || a.grantor || ':' || a.privilege_type || ':' || a.is_grantable as x
             from pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
-           where not d.datistemplate and d.datname <> 'rg_relay') s"
-  q "$R" "select coalesce(string_agg(x, ',' order by x), '') from (select p.oid::regprocedure::text || ':' || a.grantee || ':' || a.privilege_type as x
+           where d.datname <> 'rg_relay') s"
+  q "$R" "select coalesce(string_agg(x, ',' order by x), '') from (select p.oid::regprocedure::text || ':' || a.grantee || ':' || a.grantor || ':' || a.privilege_type || ':' || a.is_grantable as x
             from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
            where p.oid in ('lo_create(oid)'::regprocedure, 'lo_creat(integer)'::regprocedure, 'lo_from_bytea(oid,bytea)'::regprocedure)) s"
 }
@@ -115,7 +123,7 @@ REVERSAL="$(sed -n 's/.*REVERSAL //p' "$T/last.out")"
 [ "$(acl_state)" != "$BEFORE_ACL" ] || flunk "setup: revocations changed nothing"
 psql "$R" -XAtq -v ON_ERROR_STOP=1 -c "$REVERSAL" >/dev/null 2>&1 || flunk "setup: reversal SQL did not apply" "$REVERSAL"
 [ "$(acl_state)" = "$BEFORE_ACL" ] && ! grep -qv -E '^grant (connect on database .* to public|execute on function lo_(create|creat|from_bytea)\(.*\) to public);$' <<<"$REVERSAL" \
-  && pass "setup: printed reversal restores exactly the prior privileges ($(wc -l <<<"$REVERSAL") statements, PUBLIC only)" \
+  && pass "setup: printed reversal restores the prior ACL entries exactly, grantor and grant option included ($(wc -l <<<"$REVERSAL") statements, PUBLIC only)" \
   || flunk "setup: reversal not exact" "$(sed 's/^/error rev: /' <<<"$REVERSAL" | cat -A; diff <(tr ',' '\n' <<<"$BEFORE_ACL") <(acl_state | tr ',' '\n') | sed 's/^/error diff: /' | head -6)"
 run bash "$HERE/setup-role.sh" || flunk "setup: re-applying after reversal" "$(last)"
 [ "$(q "$O" "select has_database_privilege('relay_backup', 'rg_other', 'CONNECT')")" = f ] && pass "setup: CONNECT to other databases revoked from PUBLIC" || flunk "setup: other-database CONNECT still allowed"
@@ -143,6 +151,36 @@ q "$R" "create function public.sd_write() returns void language sql security def
 run bash "$HERE/verify-role.sh" && flunk "verify: executable SECURITY DEFINER writer must fail" "$(last)" || { grep -q 'SECURITY DEFINER routine sd_write' "$T/last.out" && pass "verify: executable SECURITY DEFINER routine caught" || flunk "verify: wrong reason" "$(last)"; }
 q "$R" 'drop function public.sd_write()' >/dev/null
 
+[ "$(q "$A" "select has_database_privilege('relay_backup', 'template1', 'CONNECT')")" = f ] && pass "setup: CONNECT revoked on template1 too" || flunk "setup: template1 still connectable"
+q "$A" 'grant connect on database template1 to public' >/dev/null
+run bash "$HERE/verify-role.sh" && flunk "verify: a reachable template database must be audited" "$(last)" || { grep -q 'database template1: can execute large-object creator' "$T/last.out" && pass "verify: reachable template1 is audited (large-object creation there caught)" || flunk "verify: template1 wrong reason" "$(last)"; }
+q "$A" 'revoke connect on database template1 from public' >/dev/null
+grep -q 'template0: template with connections disabled; refused' "$T/last.out" && pass "verify: template0 (connections disabled) proven refused by a live attempt" || flunk "verify: template0 not covered" "$(last)"
+
+if [ "$(q "$A" "select current_setting('server_version_num')::int >= 150000")" = t ]; then
+  q "$A" 'grant alter system on parameter work_mem to relay_backup' >/dev/null
+  run bash "$HERE/verify-role.sh" && flunk "verify: ALTER SYSTEM grant must fail" "$(last)" || { grep -q 'parameter grant: ALTER SYSTEM on work_mem' "$T/last.out" && pass "verify: ALTER SYSTEM parameter grant caught" || flunk "verify: parameter grant wrong reason" "$(last)"; }
+  q "$A" 'revoke alter system on parameter work_mem from relay_backup' >/dev/null
+fi
+q "$A" "alter role relay_backup in database rg_relay set work_mem = '1MB'" >/dev/null
+run bash "$HERE/verify-role.sh" && flunk "verify: stored role setting must fail" "$(last)" || { grep -q 'role setting: rg_relay work_mem=1MB' "$T/last.out" && pass "verify: stored per-database role setting caught" || flunk "verify: role setting wrong reason" "$(last)"; }
+run bash "$HERE/setup-role.sh" && flunk "setup: must refuse a role with a per-database setting" "$(last)" || { grep -q 'nothing was changed' "$T/last.out" && pass "setup: pre-audit refuses a per-database role setting it would not remove" || flunk "setup: per-db setting" "$(last)"; }
+q "$A" "alter role relay_backup in database rg_relay reset all" >/dev/null
+
+psql "$BACKUP_DATABASE_URL" -XAtq -c 'select pg_sleep(15)' >/dev/null 2>&1 & S=$!
+for _ in $(seq 1 50); do [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" -ge 1 ] && break; sleep 0.1; done
+run bash "$HERE/setup-role.sh" && flunk "setup: must refuse while a relay_backup session is connected" "$(last)" || { grep -q 'session(s) are connected' "$T/last.out" && pass "setup: refuses while a relay_backup session is connected" || flunk "setup: session refusal" "$(last)"; }
+kill $S 2>/dev/null; q "$A" "select pg_terminate_backend(pid) from pg_stat_activity where usename='relay_backup'" >/dev/null; wait $S 2>/dev/null
+
+q "$A" 'create role rg_deleg nologin' >/dev/null; q "$A" 'grant connect on database rg_other to rg_deleg with grant option' >/dev/null
+psql "$O" -XAtq -c 'set role rg_deleg' -c 'grant connect on database rg_other to public' >/dev/null
+before="$(acl_state)"
+run bash "$HERE/setup-role.sh" && flunk "setup: a PUBLIC grant from a delegated grantor must refuse" "$(last)" || {
+  grep -q 'granted by a role other than the owner' "$T/last.out" && grep -q 'nothing was changed' "$T/last.out" && [ "$(acl_state)" = "$before" ] \
+    && pass "setup: refuses (nothing changed) when a PUBLIC permission came from a delegated grantor" || flunk "setup: delegated grantor" "$(last)"; }
+psql "$O" -XAtq -c 'set role rg_deleg' -c 'revoke connect on database rg_other from public' >/dev/null
+q "$A" 'revoke connect on database rg_other from rg_deleg cascade' >/dev/null; q "$A" 'drop role rg_deleg' >/dev/null
+
 q "$A" 'create database rg_noconn' >/dev/null; q "$A" 'grant connect on database rg_noconn to relay_backup' >/dev/null; q "$A" 'alter database rg_noconn allow_connections false' >/dev/null
 run bash "$HERE/verify-role.sh" && flunk "verify: an inspection that cannot complete must fail" "$(last)" || { grep -q 'rg_noconn: audit could not complete' "$T/last.out" && pass "verify: a database that cannot be inspected fails the check" || flunk "verify: wrong reason" "$(last)"; }
 q "$A" 'alter database rg_noconn allow_connections true' >/dev/null; q "$A" 'drop database rg_noconn' >/dev/null
@@ -156,8 +194,13 @@ q "$R" 'revoke insert on events from relay_backup' >/dev/null
 
 q "$A" 'drop owned by relay_backup' >/dev/null 2>&1; psql "$R" -XAtq -c 'drop owned by relay_backup' >/dev/null; q "$A" 'drop role relay_backup' >/dev/null
 q "$R" 'grant insert on messages to public' >/dev/null
+( for _ in $(seq 1 200); do psql "$BACKUP_DATABASE_URL" -XAtq -c 'select pg_sleep(30)' >/dev/null 2>&1 && break; sleep 0.05; done ) & S=$!
 run bash "$HERE/setup-role.sh" && flunk "setup: must fail when verification fails" "$(last)" || {
-  [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && pass "setup: failed verification removes the role's LOGIN" || flunk "setup: role still able to log in after failed verification" "$(last)"; }
+  sleep 1
+  [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" = 0 ] \
+    && grep -q 'sessions were terminated' "$T/last.out" \
+    && pass "setup: failed verification removes LOGIN and terminates the role's live sessions" || flunk "setup: role still usable after failed verification" "$(last)"; }
+kill $S 2>/dev/null; wait $S 2>/dev/null
 q "$R" 'revoke insert on messages from public' >/dev/null
 run bash "$HERE/setup-role.sh" && pass "setup: re-run after the fix restores the role" || flunk "setup: re-run after fix" "$(last)"
 
@@ -173,6 +216,9 @@ seqname="$(q "$R" "select pg_get_serial_sequence('messages','seq')")"
 q "$R" "select setval('$seqname', (select max(seq) from messages), false)" >/dev/null
 rm -f "$T/hc.log"; run bash "$HERE/backup.sh" && flunk "backup: is_called=false at max(seq) must fail" "$(last)" || { grep -q 'sequence invariant broken at the source' "$T/last.out" && grep -q '/fail' "$T/hc.log" && pass "backup: next value == max (is_called=false) fails, with /fail" || flunk "backup: wrong reason" "$(last)"; }
 q "$R" "select setval('$seqname', (select max(seq) from messages), true)" >/dev/null
+q "$R" "alter sequence $seqname cache 10" >/dev/null
+run bash "$HERE/backup.sh" && flunk "backup: CACHE > 1 must fail" "$(last)" || { grep -q 'cache=10' "$T/last.out" && pass "backup: sequence with CACHE > 1 refused as unsupported" || flunk "backup: cache wrong reason" "$(last)"; }
+q "$R" "alter sequence $seqname cache 1" >/dev/null
 q "$R" 'create sequence public.loose' >/dev/null; q "$R" 'grant select on sequence public.loose to relay_backup' >/dev/null
 run bash "$HERE/backup.sh" && flunk "backup: unowned sequence must fail" "$(last)" || { grep -q 'not owned by a column' "$T/last.out" && pass "backup: unowned sequence refused as unsupported" || flunk "backup: wrong reason" "$(last)"; }
 q "$R" 'drop sequence public.loose' >/dev/null
@@ -202,8 +248,12 @@ else flunk "restore: positive drill" "$(last)"; fi
 if [ -n "${SMOKE_CMD:-}" ]; then
   q "$TG" "insert into oauth_grants values ('gx', 'a1', 'c1'); insert into oauth_access_tokens values ('hx', 'gx')" >/dev/null
   TARGET_DATABASE_URL="$TG" run bash -c "$SMOKE_CMD"; rc=$?
-  [ "$rc" = 2 ] && grep -q 'copied credential rows remain in oauth_' "$T/last.out" && pass "smoke: refuses with an OAuth credential left (agent_credentials empty)" || flunk "smoke: OAuth credential" "$(last)"
+  [ "$rc" = 2 ] && grep -q 'credential rows already present in oauth_' "$T/last.out" && pass "smoke: refuses with an OAuth credential left (agent_credentials empty)" || flunk "smoke: OAuth credential" "$(last)"
   q "$TG" "delete from oauth_access_tokens; delete from oauth_grants where grant_id='gx'" >/dev/null
+  q "$TG" "insert into agents (agent_id) values ('drill-smoke') on conflict do nothing; insert into agent_credentials (agent_id, token_hash, label) values ('drill-smoke', 'planted', 'restore drill')" >/dev/null
+  TARGET_DATABASE_URL="$TG" run bash -c "$SMOKE_CMD"; rc=$?
+  [ "$rc" = 2 ] && grep -q 'credential rows already present in agent_credentials' "$T/last.out" && pass "smoke: refuses a pre-existing credential even under its own drill-smoke name" || flunk "smoke: own-name credential" "$(last)"
+  q "$TG" "delete from agent_credentials" >/dev/null
   TARGET_DATABASE_URL="$TG" run bash -c "$SMOKE_CMD"; rc=$?
   [ "$rc" != 2 ] && pass "smoke: passes its preconditions on a verified, scrubbed drill (exit $rc)" || flunk "smoke: refused a clean drill" "$(last)"
 else echo "TEST skip smoke cases (SMOKE_CMD not set)"; fi
@@ -234,6 +284,13 @@ restore_with "nightly/$B1" drill "$T/x" raw && flunk "restore: credential count 
 
 fresh_target; q "$TG" 'create function public.f() returns int language sql as $$ select 1 $$' >/dev/null
 TARGET_DATABASE_URL="$TG" RESTORE_MODE=drill RESTORE_BACKUP_KEY="nightly/$B1" RESTORE_WAIT_MIN=1 run bash "$HERE/restore.sh" && flunk "restore: target with a function must be refused" || { grep -q 'not empty' "$T/last.out" && pass "restore: target holding only a function is not empty" || flunk "restore: empty check" "$(last)"; }
+fresh_target; q "$TG" 'create collation public.c_only (locale = '"'"'C'"'"')' >/dev/null
+TARGET_DATABASE_URL="$TG" RESTORE_MODE=drill RESTORE_BACKUP_KEY="nightly/$B1" RESTORE_WAIT_MIN=1 run bash "$HERE/restore.sh" && flunk "restore: target with a collation must be refused" || { grep -q 'not empty' "$T/last.out" && pass "restore: target holding only a collation is not empty" || flunk "restore: empty check (collation)" "$(last)"; }
+late_object() { q "$TG" "create collation public.late (locale = 'C')" >/dev/null; }
+BEFORE_UPLOAD=late_object restore_with "nightly/$B1" drill "$T/r2/nightly/$B1" \
+  && flunk "restore: an object created during the handoff wait must abort the restore" "$(last)" || {
+  grep -q 'no longer empty' "$T/last.out" && [ "$(q "$TG" "select count(*) from pg_class where relname = 'agents'")" = 0 ] \
+    && pass "restore: object created during the handoff wait aborts the restore transaction (nothing restored)" || flunk "restore: late object" "$(last)"; }
 fresh_target; q "$TG" 'select lo_create(0)' >/dev/null
 TARGET_DATABASE_URL="$TG" RESTORE_MODE=drill RESTORE_BACKUP_KEY="nightly/$B1" RESTORE_WAIT_MIN=1 run bash "$HERE/restore.sh" && flunk "restore: target with a large object must be refused" || { grep -q 'not empty' "$T/last.out" && pass "restore: target holding only a large object is not empty" || flunk "restore: empty check (lo)" "$(last)"; }
 
@@ -246,6 +303,13 @@ SET x = 2;
   return 'ok';
 end \$\$" >/dev/null
 ( source "$HERE/lib.sh"; [ "$(schema_text "$R")" != "$(schema_text "$TG")" ] ) && pass "schema: a change on a SET-like line inside a function body is detected" || flunk "schema: body change hidden by normalization"
+fresh_target; pg_dump "$R" --schema-only | psql "$TG" -XAtq >/dev/null 2>&1
+q "$TG" "create or replace function public.nested_tag() returns void language plpgsql as \$function\$
+begin
+  perform '\$other\$';
+SET search_path = pg_catalog;
+end \$function\$" >/dev/null
+( source "$HERE/lib.sh"; [ "$(schema_text "$R")" != "$(schema_text "$TG")" ] ) && pass "schema: a different \$tag\$ inside a body cannot hide a later change" || flunk "schema: nested-tag change hidden"
 
 echo "TEST SUMMARY $okn ok, $badn failed"
 for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done

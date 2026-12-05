@@ -2,8 +2,8 @@
 // Run from relay/ (after `npm run build`) at the production commit, after restore.sh in drill mode:
 //   TARGET_DATABASE_URL=... node ops/backup/drill-smoke.mjs
 // Refuses to run unless (1) restore.sh marked this database as a fully verified drill, (2) every table
-// in it is listed in tables.inventory, and (3) every credential table in that inventory is empty, apart
-// from this script's own drill-only token. It only ever authenticates with that token.
+// in it is listed in tables.inventory, and (3) every credential table in that inventory is completely
+// empty. Then it creates its own drill-only token, the only credential it will use.
 import pg from "pg";
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -31,10 +31,12 @@ if (!marker.ok || !(await one(`select count(*)::int n from drill_meta.verified`)
 const tables = (await db.query(`select relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','p')`)).rows.map((r) => r.relname);
 const unknown = tables.filter((t) => !known.has(t));
 if (unknown.length) await refuse(`tables not in tables.inventory: ${unknown.join(", ")}`);
+// Every credential table must be completely empty, this script's own agent included: a credential that
+// exists before this run, whatever its label or owner, is not one this run created. (Re-running smoke on
+// the same drill database therefore refuses; restore again for a fresh run.)
 for (const t of credential.filter((t) => tables.includes(t))) {
-  const extra = t === "agent_credentials" ? ` where agent_id <> 'drill-smoke'` : "";
-  const n = (await one(`select count(*)::int n from public.${t}${extra}`)).n;
-  if (n !== 0) await refuse(`${n} copied credential rows remain in ${t}`);
+  const n = (await one(`select count(*)::int n from public.${t}`)).n;
+  if (n !== 0) await refuse(`${n} credential rows already present in ${t} (copied, or left by an earlier run)`);
 }
 
 const project = (await one(`select project_id from projects order by created_at limit 1`))?.project_id;

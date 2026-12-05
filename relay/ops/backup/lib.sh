@@ -101,11 +101,29 @@ SQL_COUNTS_BUILDER="select 'select coalesce(json_object_agg(t, n), ''{}'') from 
   from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','p')"
 SQL_LEDGER="select coalesce(json_agg(filename order by filename), '[]') from schema_migrations"
 
+# Count of user-created objects in the current database: anything with an OID at or above
+# FirstNormalObjectId (16384) in any per-database object catalog. initdb's own objects (pg_catalog,
+# information_schema, the public schema, plpgsql) are all below it, so an empty database reports 0.
+SQL_USER_OBJECTS="select (select count(*) from pg_namespace where oid >= 16384) + (select count(*) from pg_class where oid >= 16384)
+  + (select count(*) from pg_type where oid >= 16384) + (select count(*) from pg_proc where oid >= 16384)
+  + (select count(*) from pg_collation where oid >= 16384) + (select count(*) from pg_conversion where oid >= 16384)
+  + (select count(*) from pg_operator where oid >= 16384) + (select count(*) from pg_opclass where oid >= 16384)
+  + (select count(*) from pg_opfamily where oid >= 16384) + (select count(*) from pg_am where oid >= 16384)
+  + (select count(*) from pg_ts_config where oid >= 16384) + (select count(*) from pg_ts_dict where oid >= 16384)
+  + (select count(*) from pg_ts_parser where oid >= 16384) + (select count(*) from pg_ts_template where oid >= 16384)
+  + (select count(*) from pg_extension where oid >= 16384) + (select count(*) from pg_language where oid >= 16384)
+  + (select count(*) from pg_cast where oid >= 16384) + (select count(*) from pg_transform where oid >= 16384)
+  + (select count(*) from pg_event_trigger where oid >= 16384) + (select count(*) from pg_publication where oid >= 16384)
+  + (select count(*) from pg_foreign_data_wrapper where oid >= 16384) + (select count(*) from pg_foreign_server where oid >= 16384)
+  + (select count(*) from pg_user_mapping where oid >= 16384) + (select count(*) from pg_default_acl where oid >= 16384)
+  + (select count(*) from pg_statistic_ext where oid >= 16384) + (select count(*) from pg_largeobject_metadata)"
+
 # Sequence safety invariant. Sequence state is outside MVCC snapshots, so it is never compared for
 # equality. For each sequence in public: the next value it will actually hand out (from the sequence's
 # own last_value and is_called, not pg_sequences, which is null after setval(..., false)) must be above
 # the owning column's maximum and within the sequence's bounds. Descending, cycling and unowned
-# sequences are refused as unsupported; the relay uses none. Returns a query yielding
+# sequences, and sequences with CACHE > 1 (whose last_value runs ahead of values other sessions still
+# hold), are refused as unsupported; the relay uses none. Returns a query yielding
 # [{sequence, column, ok, detail}, ...].
 SQL_SEQ_BUILDER="$(cat <<'SQL'
 with seqs as (
@@ -119,8 +137,8 @@ with seqs as (
   join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
 ), parts as (
   select format($q$select json_build_object('sequence', %L, 'column', %L, 'ok', v.ok, 'detail', v.detail) x from (
-      select (p.seqincrement > 0 and not p.seqcycle and st.nxt <= p.seqmax and (m.mx is null or st.nxt > m.mx)) as ok,
-             format('next=%%s max=%%s increment=%%s cycle=%%s', st.nxt, m.mx, p.seqincrement, p.seqcycle) as detail
+      select (p.seqincrement > 0 and not p.seqcycle and p.seqcache = 1 and st.nxt <= p.seqmax and (m.mx is null or st.nxt > m.mx)) as ok,
+             format('next=%%s max=%%s increment=%%s cycle=%%s cache=%%s', st.nxt, m.mx, p.seqincrement, p.seqcycle, p.seqcache) as detail
       from (select case when s.is_called then s.last_value::numeric + p2.seqincrement else s.last_value::numeric end as nxt
               from public.%I s, pg_sequence p2 where p2.seqrelid = %s) st,
            (select max(%I)::numeric as mx from public.%I) m,
@@ -142,16 +160,23 @@ SQL
 # their random key), and only outside dollar-quoted function bodies, which are compared verbatim.
 schema_text() {
   pg_dump "$1" --schema-only --no-owner --no-acl ${2:+--snapshot="$2"} | awk '
+    # tag: the dollar-quote delimiter that opened the current body ("" when outside any body). Only that
+    # exact delimiter closes it, so a different $tag$ inside a body (in a string, say) cannot end it early.
     {
       line = $0
-      if (!body) {
+      if (tag == "") {
         if (line == "" || line == "--" || line ~ /^-- /) next
         if (line ~ /^\\(restrict|unrestrict) [A-Za-z0-9]+$/) next
         if (line ~ /^SET [a-z_]+ = .*;$/) next
         if (line ~ /^SELECT pg_catalog\.set_config\(.search_path., .., false\);$/) next
       }
       print line
-      n = gsub(/\$[A-Za-z_0-9]*\$/, "&", line)
-      if (n % 2 == 1) body = !body
+      rest = line
+      while (match(rest, /\$[A-Za-z_][A-Za-z_0-9]*\$|\$\$/)) {
+        t = substr(rest, RSTART, RLENGTH)
+        if (tag == "") tag = t
+        else if (t == tag) tag = ""
+        rest = substr(rest, RSTART + RLENGTH)
+      }
     }'
 }

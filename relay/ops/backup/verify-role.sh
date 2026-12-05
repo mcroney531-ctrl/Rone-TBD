@@ -27,13 +27,18 @@ attrs="$(psql "$OWNER" -XAtq -v ON_ERROR_STOP=1 -c "select rolsuper::int::text||
 members="$(psql "$OWNER" -XAtq -v ON_ERROR_STOP=1 -c "select coalesce(string_agg(r.rolname, ','), '') from pg_auth_members m join pg_roles r on r.oid = m.roleid where m.member = '$ROLE'::regrole")"
 [ -z "$members" ] && ok "member of no other role (including predefined roles such as pg_read_all_data, pg_write_all_data)" || bad "member of: $members"
 
-# ---------- 1. owner-side audit in every database ----------
-mapfile -d '' -t DBS < <(psql "$OWNER" -XAtq -0 -v ON_ERROR_STOP=1 -c "select datname from pg_database where not datistemplate order by datname")
+# ---------- 1. owner-side audit in every database, template databases included ----------
+# Being a template doesn't stop connections (template1 accepts them by default); only datallowconn does.
+mapfile -d '' -t DBS < <(psql "$OWNER" -XAtq -0 -v ON_ERROR_STOP=1 -c "select datname from pg_database order by datname")
 [ "${#DBS[@]}" -gt 0 ] || bad "could not list databases"
-NOCONNECT=()
+NOCONNECT=(); DISABLED=()
 for db in "${DBS[@]}"; do
   [ -n "$db" ] || continue
   home=0; [ "$db" = "$HOME_DB" ] && home=1
+  if [ "$home" = 0 ] && [ "$(psql "$OWNER" -XAtq -v ON_ERROR_STOP=1 -v db="$db" <<<"select datallowconn from pg_database where datname = :'db'")" = f ] \
+     && [ "$(psql "$OWNER" -XAtq -v ON_ERROR_STOP=1 -v db="$db" <<<"select datistemplate from pg_database where datname = :'db'")" = t ]; then
+    DISABLED+=("$db"); continue           # a template with connections disabled for everyone (template0); proven below
+  fi
   if [ "$home" = 0 ] && [ "$(psql "$OWNER" -XAtq -v ON_ERROR_STOP=1 -v role="$ROLE" -v db="$db" <<<"select has_database_privilege(:'role', :'db', 'CONNECT')")" = f ]; then
     NOCONNECT+=("$db"); continue          # proven below by an actual connection attempt
   fi
@@ -105,6 +110,11 @@ if [ -n "$probe" ]; then
     "") bad "live attempts produced no summary" ;;
   esac
 fi
+for db in "${DISABLED[@]}"; do
+  out=""; rc=0; out="$(psql "$(url_with_db "$URL" "$db")" -XAtq -c 'select 1' 2>&1)" || rc=$?
+  if [ "$rc" != 0 ] && grep -qE 'is not currently accepting connections|permission denied for database' <<<"$out"; then ok "database $db: template with connections disabled; refused"
+  else bad "database $db: expected a refusal, got: ${out:0:160}"; fi
+done
 for db in "${NOCONNECT[@]}"; do
   out=""; rc=0; out="$(psql "$(url_with_db "$URL" "$db")" -XAtq -c 'select 1' 2>&1)" || rc=$?
   if [ "$rc" != 0 ] && grep -q 'permission denied for database' <<<"$out"; then ok "database $db: connection refused by privilege"

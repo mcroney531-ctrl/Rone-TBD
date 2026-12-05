@@ -83,3 +83,29 @@ violations as (
     and (has_table_privilege(r.rid, rels.oid, 'SELECT') or has_any_column_privilege(r.rid, rels.oid, 'SELECT'))
 )
 select msg from violations order by msg;
+
+-- Cluster-wide checks, reported once (from the relay's database):
+-- persistent configuration grants (ALTER SYSTEM / SET on parameters, PostgreSQL 15+), role attributes,
+-- memberships, and stored role settings other than the read-only default setup applies.
+select (current_setting('server_version_num')::int >= 150000) as has_param_acl \gset
+\if :has_param_acl
+select 'parameter grant: ' || a.privilege_type || ' on ' || p.parname
+         || case when a.grantee = 0 then ' (to PUBLIC)' else '' end
+  from pg_parameter_acl p, aclexplode(p.paracl) a
+ where :home = 1 and a.grantee in (:'role'::regrole::oid, 0)
+ order by 1;
+\endif
+select 'role attribute: ' || v.name
+  from pg_roles r, lateral (values ('superuser', r.rolsuper), ('createrole', r.rolcreaterole), ('createdb', r.rolcreatedb),
+                                   ('replication', r.rolreplication), ('bypassrls', r.rolbypassrls)) v(name, is_set)
+ where :home = 1 and r.rolname = :'role' and v.is_set
+ order by 1;
+select 'member of role ' || m.roleid::regrole::text
+  from pg_auth_members m
+ where :home = 1 and m.member = :'role'::regrole
+ order by 1;
+select 'role setting: ' || coalesce(quote_ident(d.datname), '(all databases)') || ' ' || array_to_string(s.setconfig, ',')
+  from pg_db_role_setting s left join pg_database d on d.oid = s.setdatabase
+ where :home = 1 and s.setrole = :'role'::regrole
+   and not (s.setdatabase = 0 and s.setconfig = array['default_transaction_read_only=on'])
+ order by 1;

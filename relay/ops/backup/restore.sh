@@ -42,14 +42,7 @@ OBJECT="drill/restore-${RUN_ID:0:12}.age"
 WORK="$(mktemp -d)"; SECDIR="$(secure_dir)"
 
 # ---------- 0. the target must be empty: no user objects of any kind ----------
-OBJECTS="$(psql "$TARGET_DATABASE_URL" -XAtq -v ON_ERROR_STOP=1 -c "
-  select (select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
-           where n.nspname not in ('pg_catalog','information_schema') and n.nspname !~ '^pg_toast')
-       + (select count(*) from pg_namespace where nspname not in ('public','information_schema') and nspname !~ '^pg_')
-       + (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname not in ('pg_catalog','information_schema'))
-       + (select count(*) from pg_type t join pg_namespace n on n.oid = t.typnamespace where n.nspname not in ('pg_catalog','information_schema') and n.nspname !~ '^pg_toast')
-       + (select count(*) from pg_largeobject_metadata)
-       + (select count(*) from pg_extension where extname <> 'plpgsql')")"
+OBJECTS="$(psql "$TARGET_DATABASE_URL" -XAtq -v ON_ERROR_STOP=1 -c "$SQL_USER_OBJECTS")"
 [ "$OBJECTS" = 0 ] || fail "target database is not empty ($OBJECTS user objects); refusing to restore over it"
 
 # ---------- 1. one-time key ----------
@@ -99,6 +92,8 @@ PRESENT_CRED="$(comm -12 <(printf '%s\n' "$DUMP_TABLES") <(inventory credential 
 
 # ---------- 5. restore, all or nothing. In a drill the credential deletion is in the same transaction ----------
 pg_restore --no-owner --no-acl -f "$WORK/restore.sql" "$WORK/x/data.dump" || fail "could not read the dump"
+# Checked again inside the restore transaction, so nothing created during the handoff wait slips past.
+printf 'do $e$ begin if (%s) > 0 then raise exception %s; end if; end $e$;\n' "$SQL_USER_OBJECTS" "'target database is no longer empty'" > "$WORK/precheck.sql"
 : > "$WORK/scrub.sql"
 if [ "$MODE" = drill ] && [ -n "${PRESENT_CRED// /}" ]; then
   # Prove each credential table restored completely (its count matches the signed manifest), then empty them.
@@ -108,7 +103,7 @@ if [ "$MODE" = drill ] && [ -n "${PRESENT_CRED// /}" ]; then
   done
   printf 'truncate %s;\n' "$(for t in $PRESENT_CRED; do printf 'public.%s, ' "$t"; done | sed 's/, $//')" >> "$WORK/scrub.sql"
 fi
-psql "$TARGET_DATABASE_URL" -X -q -1 -v ON_ERROR_STOP=1 -f "$WORK/restore.sql" -f "$WORK/scrub.sql" >/dev/null \
+psql "$TARGET_DATABASE_URL" -X -q -1 -v ON_ERROR_STOP=1 -f "$WORK/precheck.sql" -f "$WORK/restore.sql" -f "$WORK/scrub.sql" >/dev/null \
   || fail "restore failed and was rolled back; the target is unchanged"
 rm -f "$WORK/restore.sql"
 
