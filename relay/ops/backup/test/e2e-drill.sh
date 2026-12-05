@@ -5,7 +5,7 @@
 # Every stage must succeed and the target state is asserted; the last line is "E2E PASS" (exit 0) or
 # "E2E FAIL: <reason>" (exit 1). The smoke test then runs separately, from the relay's deploy build.
 set -uo pipefail
-cd /tmp
+HERE="$(cd "$(dirname "$0")/.." && pwd)"; cd /tmp
 log() { echo "E2E $*"; }
 die() { log "FAIL: $*"; exit 1; }
 SRC="${SRC_URL:?}"; TGT="${TGT_URL:?}"
@@ -16,7 +16,7 @@ log "source schema (migrated by the relay deploy build): $(psql "$SRC" -XAtqc "s
 log "image: age $(age --version), $(pg_dump --version), $(ssh -V 2>&1 | cut -d, -f1)"
 
 log "--- regression suite against the target server"
-ADMIN_URL="$TGT" bash /opt/backup/test/regress.sh > /tmp/regress.out 2>&1; rrc=$?
+ADMIN_URL="$TGT" bash $HERE/test/regress.sh > /tmp/regress.out 2>&1; rrc=$?
 grep -E '^TEST' /tmp/regress.out | sed 's/^/E2E /'
 [ "$rrc" = 0 ] && grep -qE '^TEST SUMMARY [0-9]+ ok, 0 failed$' /tmp/regress.out || die "regression suite failed (exit $rrc)"
 
@@ -43,19 +43,19 @@ export R2_ROOT="$K/r2" ALLOWED_SIGNERS_FILE="$K/allowed" BACKUP_SIGNING_KEY="$(b
 export OWNER_DATABASE_URL="$SRC" BACKUP_ROLE_PASSWORD="$PW" BACKUP_DATABASE_URL="${BASH_REMATCH[1]}relay_backup:$PW@${BASH_REMATCH[4]}"
 
 log "--- setup-role on the source (relay running against it as its superuser)"
-bash /opt/backup/setup-role.sh > "$K/setup.log" 2>&1; src=$?
+bash $HERE/setup-role.sh > "$K/setup.log" 2>&1; src=$?
 sed 's/^/E2E setup | /' "$K/setup.log"
 [ "$src" = 0 ] || die "setup-role exited $src"
 
 log "--- backup"
-bash /opt/backup/backup.sh > "$K/backup.log" 2>&1; brc=$?
+bash $HERE/backup.sh > "$K/backup.log" 2>&1; brc=$?
 sed 's/^/E2E backup | /' "$K/backup.log"
 [ "$brc" = 0 ] || die "backup exited $brc"
 F="$(ls "$K/r2/nightly" | head -1)"; [ -n "$F" ] || die "no backup object was written"
 
 log "--- drill restore into the target server's empty default database"
 TARGET_DATABASE_URL="$TGT" RESTORE_MODE=drill RESTORE_BACKUP_KEY="nightly/$F" RESTORE_WAIT_MIN=2 RAILWAY_DEPLOYMENT_ID=e2edrill0000x \
-  bash /opt/backup/restore.sh > "$K/restore.log" 2>&1 & P=$!
+  bash $HERE/restore.sh > "$K/restore.log" 2>&1 & P=$!
 for i in $(seq 1 100); do grep -q "UPLOAD AS" "$K/restore.log" && break; sleep 0.2; done
 # Rone's PC, simulated: decrypt with the owner key, re-encrypt to the one-time key read from the job's log.
 age -d -i "$K/owner.key" "$K/r2/nightly/$F" | age -r "$(grep -o 'age1[0-9a-z]*' "$K/restore.log" | head -1)" -o "$K/r2/$(grep -o 'drill/restore-[^ ]*' "$K/restore.log" | head -1)" \
