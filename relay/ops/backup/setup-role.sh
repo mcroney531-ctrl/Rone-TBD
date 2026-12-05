@@ -22,6 +22,9 @@
 #   BACKUP_ROLE_PASSWORD is installed only after verification passes, so nothing holding the real
 #   credentials can connect while the role is unverified.
 #   4. verify (verify-role.sh), then install the real password.
+# Every run ends with exactly one "SETUP RESULT:" line: VERIFIED, REFUSED (nothing changed), LOCKED OUT, or
+# LOCKOUT FAILED (with the commands to run by hand). Intermediate "lockout:" lines are not a
+# result. No "SETUP RESULT:" line means the run was killed outright: disable the role by hand (RUNBOOK).
 # Every configuration check runs before the first change. From the first change on, an EXIT trap guarantees
 # that ANY failure or interruption (refusal, rolled-back transaction, failed verification, failed password
 # install, signal) ends with LOGIN removed, every relay_backup session terminated and the result confirmed.
@@ -29,6 +32,44 @@
 # The superuser that owns the database is unaffected by PUBLIC revocations.
 source "$(dirname "$0")/lib.sh"
 ROLE=relay_backup
+# ---------- lockout: shared by every failure path from the first change on ----------
+VERIFIED=0; ARMED=0
+lockout() { # NOLOGIN, then terminate and recount over two seconds; logs the confirmed state
+  local exists left=unknown
+  exists="$(psql "$O" -XAtq -c "select count(*) from pg_roles where rolname = '$ROLE'" 2>/dev/null || echo unknown)"
+  if [ "$exists" = 0 ]; then log "lockout: $ROLE does not exist (nothing to disable)"; return 0; fi
+  if ! psql "$O" -XAtq -v ON_ERROR_STOP=1 -c "alter role $ROLE nologin" >/dev/null 2>&1; then
+    log "lockout FAILED: $ROLE could not be disabled"; return 1
+  fi
+  # LOGIN is off, so no new session can start. Terminate each remaining session and wait (up to 5 s each)
+  # for it to exit; repeat over two seconds so a backend still starting up is caught when it appears.
+  for _ in 1 2 3 4 5; do
+    psql "$O" -XAtq -c "select pg_terminate_backend(pid, 5000) from pg_stat_activity where usename = '$ROLE'" >/dev/null 2>&1 || true
+    sleep 0.4
+    left="$(psql "$O" -XAtq -c "select count(*) from pg_stat_activity where usename = '$ROLE'" 2>/dev/null || echo unknown)"
+  done
+  if [ "$left" = 0 ]; then log "lockout: $ROLE can no longer log in and no $ROLE session remains (confirmed over 2 s)"
+  else log "lockout INCOMPLETE: $ROLE can no longer log in, but $left $ROLE session(s) are still present"; return 1; fi
+}
+on_exit() {
+  local rc=$?
+  # Cleanup must not itself be interruptible: further INT/TERM/HUP are ignored from here to the end.
+  trap '' INT TERM HUP; trap - EXIT
+  if [ "$ARMED" = 1 ] && [ "$VERIFIED" != 1 ]; then
+    if lockout; then
+      log "SETUP RESULT: LOCKED OUT. $ROLE cannot log in with any password and no $ROLE session remains. Fix the reported problem, then re-run setup."
+    else
+      log "SETUP RESULT: LOCKOUT FAILED. As the owner, run now: alter role $ROLE nologin; then terminate its sessions: select pg_terminate_backend(pid) from pg_stat_activity where usename = '$ROLE';"
+    fi
+    [ "$rc" != 0 ] || rc=1
+  elif [ "$VERIFIED" != 1 ]; then
+    log "SETUP RESULT: REFUSED. Nothing was changed."
+    [ "$rc" != 0 ] || rc=1
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM HUP
 for v in OWNER_DATABASE_URL BACKUP_ROLE_PASSWORD; do [ -n "${!v:-}" ] || { log "SETUP refused: $v is not set"; exit 2; }; done
 [[ "$BACKUP_ROLE_PASSWORD" =~ ^[0-9a-f]{40,}$ ]] || { log "SETUP refused: BACKUP_ROLE_PASSWORD must be at least 40 lowercase hex characters"; exit 2; }
 O="$OWNER_DATABASE_URL"
@@ -45,6 +86,10 @@ if [[ "$REAL_URL" =~ ^(postgres(ql)?://relay_backup:)[^@/?#]+(@[^#]*)$ ]]; then
   [[ "$VERIFY_URL_TEMP" =~ [?\&]password= ]] && VERIFY_URL_TEMP=""
 fi
 [ -n "$VERIFY_URL_TEMP" ] || { log "SETUP refused: BACKUP_DATABASE_URL must have the form postgresql://relay_backup:<password>@host[:port]/db[?options], password in the URL's user part only (nothing was changed)"; exit 2; }
+# libpq itself must accept the verifier URL and reach the server (pg_isready parses it exactly as psql will,
+# and needs no login), so a URL the shape check lets through but libpq rejects fails here, not after changes.
+pg_isready -q -t 15 -d "$VERIFY_URL_TEMP" 2>/dev/null \
+  || { log "SETUP refused: BACKUP_DATABASE_URL is not a valid connection URL for libpq, or its server is not reachable (nothing was changed)"; exit 2; }
 LO_FUNCS="'lo_create(oid)'::regprocedure, 'lo_creat(integer)'::regprocedure, 'lo_from_bytea(oid,bytea)'::regprocedure"
 
 # ---------- 1. assumptions ----------
@@ -60,37 +105,6 @@ log "BEFORE login roles: $(psql "$O" -XAtq -c "select string_agg(rolname || case
 log "BEFORE sessions on this database: $(psql "$O" -XAtq -c "select coalesce(string_agg(distinct coalesce(a.usename, '?') || coalesce('/' || nullif(a.application_name, ''), ''), ', '), 'none') from pg_stat_activity a where a.datname = current_database() and a.pid <> pg_backend_pid()")"
 log "BEFORE large objects in this database: $(psql "$O" -XAtq -c 'select count(*) from pg_largeobject_metadata')"
 
-# ---------- lockout: shared by every failure path from the first change on ----------
-VERIFIED=0; ARMED=0
-lockout() { # NOLOGIN, then terminate and recount over two seconds; logs the confirmed state
-  local exists left=unknown
-  exists="$(psql "$O" -XAtq -c "select count(*) from pg_roles where rolname = '$ROLE'" 2>/dev/null || echo unknown)"
-  if [ "$exists" = 0 ]; then log "LOCKOUT: $ROLE does not exist (nothing to disable)"; return 0; fi
-  if ! psql "$O" -XAtq -v ON_ERROR_STOP=1 -c "alter role $ROLE nologin" >/dev/null 2>&1; then
-    log "LOCKOUT FAILED: $ROLE could not be disabled: remove its LOGIN and terminate its sessions by hand now"; return 1
-  fi
-  # LOGIN is off, so no new session can start. Terminate each remaining session and wait (up to 5 s each)
-  # for it to exit; repeat over two seconds so a backend still starting up is caught when it appears.
-  for _ in 1 2 3 4 5; do
-    psql "$O" -XAtq -c "select pg_terminate_backend(pid, 5000) from pg_stat_activity where usename = '$ROLE'" >/dev/null 2>&1 || true
-    sleep 0.4
-    left="$(psql "$O" -XAtq -c "select count(*) from pg_stat_activity where usename = '$ROLE'" 2>/dev/null || echo unknown)"
-  done
-  if [ "$left" = 0 ]; then log "LOCKOUT: $ROLE can no longer log in and no $ROLE session remains (confirmed over 2 s)"
-  else log "LOCKOUT INCOMPLETE: $ROLE can no longer log in, but $left $ROLE session(s) are still present; terminate them by hand now"; return 1; fi
-}
-on_exit() {
-  local rc=$?
-  trap - EXIT INT TERM HUP
-  if [ "$ARMED" = 1 ] && [ "$VERIFIED" != 1 ]; then
-    lockout || true
-    log "SETUP did not complete: $ROLE is disabled until setup succeeds; its real password is not active"
-    [ "$rc" != 0 ] || rc=1
-  fi
-  exit "$rc"
-}
-trap on_exit EXIT
-trap 'exit 130' INT TERM HUP
 
 # ---------- 2. existing role: lock it out, then audit it ----------
 if [ "$(psql "$O" -XAtq -c "select count(*) from pg_roles where rolname = '$ROLE'")" = 1 ]; then
@@ -211,3 +225,4 @@ select format('alter role relay_backup password %L', :'pw') \gexec
 SQL
 VERIFIED=1
 log "verified: the real password is now installed; until this moment only setup's verifier could log in"
+log "SETUP RESULT: VERIFIED"

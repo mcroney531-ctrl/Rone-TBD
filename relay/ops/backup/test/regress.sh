@@ -120,7 +120,7 @@ acl_state() {
            where p.oid in ('lo_create(oid)'::regprocedure, 'lo_creat(integer)'::regprocedure, 'lo_from_bytea(oid,bytea)'::regprocedure)) s"
 }
 BEFORE_ACL="$(acl_state)"
-if run bash "$HERE/setup-role.sh"; then pass "setup: creates the role and verifies it ($(grep -c ' ok ' "$T/last.out") checks ok)"; else flunk "setup: clean server" "$(last)"; fi
+if run bash "$HERE/setup-role.sh" && grep -q 'SETUP RESULT: VERIFIED' "$T/last.out"; then pass "setup: creates the role and verifies it ($(grep -c ' ok ' "$T/last.out") checks ok)"; else flunk "setup: clean server" "$(last)"; fi
 grep -q 'BEFORE login roles' "$T/last.out" && grep -q 'BEFORE database rg_other acl=' "$T/last.out" && grep -q 'BEFORE function lo_create(oid) acl=' "$T/last.out" \
   && pass "setup: prints the before-state of everything it revokes" || flunk "setup: before-state missing" "$(last)"
 REVERSAL="$(sed -n 's/.*REVERSAL //p' "$T/last.out")"
@@ -194,6 +194,7 @@ q "$R" 'grant insert on events to relay_backup' >/dev/null
 NEWPW="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"; BACKUP_ROLE_PASSWORD="$NEWPW" BACKUP_DATABASE_URL="${BACKUP_DATABASE_URL/:$PW@/:$NEWPW@}" run bash "$HERE/setup-role.sh" && flunk "setup: re-run over an unsafe role must refuse" "$(last)" || {
   [ "$before" = "$(q "$A" "select rolpassword from pg_authid where rolname='relay_backup'")" ] && grep -q 'nothing else was changed' "$T/last.out" \
     && [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && ! psql "$BACKUP_DATABASE_URL" -XAtqc 'select 1' >/dev/null 2>&1 \
+    && [ "$(grep -c 'SETUP RESULT:' "$T/last.out")" = 1 ] && grep -q 'SETUP RESULT: LOCKED OUT' "$T/last.out" \
     && pass "setup: re-key over an unsafe role disables its login first, refuses, and changes nothing else (old password refused live)" || flunk "setup: unsafe re-key" "$(last)"; }
 q "$R" 'revoke insert on events from relay_backup' >/dev/null; q "$A" 'alter role relay_backup login' >/dev/null
 
@@ -202,6 +203,10 @@ before="$(acl_state)|$(q "$A" "select rolcanlogin::text || rolpassword from pg_a
 BACKUP_DATABASE_URL="${BACKUP_DATABASE_URL/:$PW@/@}" run bash "$HERE/setup-role.sh"; rc=$?
 [ "$rc" = 2 ] && grep -q 'nothing was changed' "$T/last.out" && [ "$before" = "$(acl_state)|$(q "$A" "select rolcanlogin::text || rolpassword from pg_authid where rolname='relay_backup'")" ] \
   && pass "setup: a backup URL without a password is refused before any change" || flunk "setup: unusable URL (rc=$rc)" "$(last)"
+# Passes the shape check, but libpq rejects it (unclosed IPv6 bracket): must also be refused before any change.
+BACKUP_DATABASE_URL="postgresql://relay_backup:$PW@[::1/rg_relay" run bash "$HERE/setup-role.sh"; rc=$?
+[ "$rc" = 2 ] && grep -q 'not a valid connection URL for libpq' "$T/last.out" && [ "$before" = "$(acl_state)|$(q "$A" "select rolcanlogin::text || rolpassword from pg_authid where rolname='relay_backup'")" ] \
+  && pass "setup: a URL libpq rejects is refused before any change" || flunk "setup: malformed URL (rc=$rc)" "$(last)"
 
 q "$A" 'drop owned by relay_backup' >/dev/null 2>&1; psql "$R" -XAtq -c 'drop owned by relay_backup' >/dev/null; q "$A" 'drop role relay_backup' >/dev/null
 q "$R" 'grant insert on messages to public' >/dev/null
@@ -224,7 +229,7 @@ run bash "$HERE/setup-role.sh"; rc=$?
 kill $S 2>/dev/null; wait $S 2>/dev/null
 auth=0; [ -f "$T/intruder.auth" ] && auth="$(wc -l < "$T/intruder.auth")"; rows="$(q "$R" "select count(*) from messages where body ? 'intruder'")"
 [ "$rc" != 0 ] && [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" = 0 ] \
-  && grep -q 'no relay_backup session remains (confirmed' "$T/last.out" && [ "$auth" = 0 ] && [ "$rows" = 0 ] \
+  && grep -q 'no relay_backup session remains (confirmed' "$T/last.out" && [ "$(grep -c 'SETUP RESULT:' "$T/last.out")" = 1 ] && grep -q 'SETUP RESULT: LOCKED OUT' "$T/last.out" && [ "$auth" = 0 ] && [ "$rows" = 0 ] \
   && pass "setup: a client with the real credentials never gets in while the role is unverified (0 authentications, 0 writes); failed verification leaves LOGIN off and no session" \
   || flunk "setup: role usable before or after failed verification (rc=$rc, intruder authentications: $auth, intruder rows: $rows)" "$(last)"
 # Positive control: had the role been admitted with the real password, the same probe would have got in
@@ -237,14 +242,23 @@ q "$A" 'alter role relay_backup nologin' >/dev/null; q "$R" "delete from message
 q "$R" 'revoke insert on messages from public' >/dev/null
 run bash "$HERE/setup-role.sh" && pass "setup: re-run after the fix restores the role" || flunk "setup: re-run after fix" "$(last)"
 
-# Interrupted after the transaction committed (during verification): the exit trap must still lock it out.
+# Interrupted after the transaction committed (during verification), and signalled again repeatedly while
+# cleaning up: the exit trap must still lock it out, and cleanup must not be cut short.
+real_pw_works() { # LOGIN switched on only for the probe: does the real password authenticate?
+  q "$A" 'alter role relay_backup login' >/dev/null
+  local r=1; psql "$BACKUP_DATABASE_URL" -XAtqc 'select 1' >/dev/null 2>&1 && r=0
+  q "$A" 'alter role relay_backup nologin' >/dev/null; return $r
+}
 bash "$HERE/setup-role.sh" > "$T/term.out" 2>&1 & S=$!
-for _ in $(seq 1 200); do grep -q 'created or updated' "$T/term.out" && break; sleep 0.05; done
-kill -TERM $S; rc=0; wait $S || rc=$?
+seen=0; for _ in $(seq 1 600); do grep -q 'created or updated' "$T/term.out" && { seen=1; break; }; sleep 0.05; done
+kill -TERM $S 2>/dev/null
+for _ in $(seq 1 100); do kill -0 $S 2>/dev/null || break; kill -TERM $S 2>/dev/null; sleep 0.1; done
+rc=0; wait $S || rc=$?
 cp "$T/term.out" "$T/last.out"
-[ "$rc" != 0 ] && [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" = 0 ] \
-  && grep -q 'no relay_backup session remains (confirmed' "$T/last.out" && ! grep -q 'real password is now installed' "$T/last.out" \
-  && pass "setup: SIGTERM after the transaction committed leaves LOGIN off, no session, real password not installed" || flunk "setup: interrupted setup (rc=$rc)" "$(last)"
+[ "$seen" = 1 ] && [ "$rc" != 0 ] && [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" = 0 ] \
+  && grep -q 'SETUP RESULT: LOCKED OUT' "$T/last.out" && [ "$(grep -c 'SETUP RESULT:' "$T/last.out")" = 1 ] && ! real_pw_works \
+  && pass "setup: SIGTERM after the transaction committed, repeated during cleanup, leaves LOGIN off, no session, and the real password not installed (checked live)" \
+  || flunk "setup: interrupted setup (marker seen=$seen, rc=$rc)" "$(last)"
 run bash "$HERE/setup-role.sh" || flunk "setup: re-run after interruption" "$(last)"
 
 # Two sessions: an uncommitted GRANT is in flight when setup starts. Setup must wait for it (catalog
