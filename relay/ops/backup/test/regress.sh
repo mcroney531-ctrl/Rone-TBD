@@ -68,6 +68,10 @@ begin
   perform '$other$';
 SET search_path = public;
 end $function$;
+comment on schema public is 'uses $function$ quoting';
+comment on table agents is 'line one
+SET x = 1;
+end';
 insert into agents (agent_id) select 'a' || g from generate_series(1, 20) g;
 insert into agent_credentials (agent_id, token_hash) select 'a' || g, md5(g::text) from generate_series(1, 20) g;
 insert into projects values ('p1', 'one');
@@ -198,11 +202,25 @@ q "$R" 'grant insert on messages to public' >/dev/null
 run bash "$HERE/setup-role.sh" && flunk "setup: must fail when verification fails" "$(last)" || {
   sleep 1
   [ "$(q "$A" "select rolcanlogin from pg_roles where rolname='relay_backup'")" = f ] && [ "$(q "$A" "select count(*) from pg_stat_activity where usename='relay_backup'")" = 0 ] \
-    && grep -q 'sessions were terminated' "$T/last.out" \
+    && grep -q 'no relay_backup session remains (confirmed)' "$T/last.out" \
     && pass "setup: failed verification removes LOGIN and terminates the role's live sessions" || flunk "setup: role still usable after failed verification" "$(last)"; }
 kill $S 2>/dev/null; wait $S 2>/dev/null
 q "$R" 'revoke insert on messages from public' >/dev/null
 run bash "$HERE/setup-role.sh" && pass "setup: re-run after the fix restores the role" || flunk "setup: re-run after fix" "$(last)"
+
+# Two sessions: an uncommitted GRANT is in flight when setup starts. Setup must wait for it (catalog
+# locks), then read and revoke the same committed state, so its printed reversal matches what it removed.
+psql "$O" -XAtq -c 'begin' -c 'grant connect on database rg_other to public' -c 'select pg_sleep(4)' -c 'commit' >/dev/null 2>&1 & B=$!
+sleep 1
+t0=$(date +%s); run bash "$HERE/setup-role.sh"; rc=$?; took=$(( $(date +%s) - t0 )); wait $B
+REV2="$(sed -n 's/.*REVERSAL //p' "$T/last.out")"
+if [ "$rc" = 0 ] && [ "$took" -ge 2 ] && grep -qx 'grant connect on database rg_other to public;' <<<"$REV2" \
+   && [ "$(q "$O" "select has_database_privilege('public', 'rg_other', 'CONNECT')")" = f ]; then
+  psql "$R" -XAtq -v ON_ERROR_STOP=1 -c "$(grep 'rg_other' <<<"$REV2")" >/dev/null
+  [ "$(q "$O" "select has_database_privilege('public', 'rg_other', 'CONNECT')")" = t ] \
+    && pass "setup: waits for a concurrent grant (${took}s, $(grep -c 'retrying' "$T/last.out") retries), then its reversal matches exactly what it revoked" || flunk "setup: concurrent reversal did not restore the grant"
+else flunk "setup: concurrent grant (rc=$rc took=${took}s)" "$(last)"; fi
+run bash "$HERE/setup-role.sh" || flunk "setup: re-applying after the concurrency case" "$(last)"
 
 # ======================= backup =======================
 rm -f "$T/hc.log"
@@ -291,6 +309,11 @@ BEFORE_UPLOAD=late_object restore_with "nightly/$B1" drill "$T/r2/nightly/$B1" \
   && flunk "restore: an object created during the handoff wait must abort the restore" "$(last)" || {
   grep -q 'no longer empty' "$T/last.out" && [ "$(q "$TG" "select count(*) from pg_class where relname = 'agents'")" = 0 ] \
     && pass "restore: object created during the handoff wait aborts the restore transaction (nothing restored)" || flunk "restore: late object" "$(last)"; }
+fresh_target; q "$TG" "create subscription rg_sub connection 'dbname=rg_nowhere' publication rg_pub with (connect = false)" >/dev/null 2>&1; q "$TG" 'alter subscription rg_sub set (slot_name = none)' >/dev/null 2>&1
+if [ "$(q "$TG" "select count(*) from pg_subscription where subname = 'rg_sub'")" = 1 ]; then
+  TARGET_DATABASE_URL="$TG" RESTORE_MODE=drill RESTORE_BACKUP_KEY="nightly/$B1" RESTORE_WAIT_MIN=1 run bash "$HERE/restore.sh" && flunk "restore: target with a subscription must be refused" || { grep -q 'not empty' "$T/last.out" && pass "restore: target holding only a (disabled) subscription is not empty" || flunk "restore: empty check (subscription)" "$(last)"; }
+  q "$TG" 'drop subscription rg_sub' >/dev/null
+else flunk "restore: could not create the test subscription"; fi
 fresh_target; q "$TG" 'select lo_create(0)' >/dev/null
 TARGET_DATABASE_URL="$TG" RESTORE_MODE=drill RESTORE_BACKUP_KEY="nightly/$B1" RESTORE_WAIT_MIN=1 run bash "$HERE/restore.sh" && flunk "restore: target with a large object must be refused" || { grep -q 'not empty' "$T/last.out" && pass "restore: target holding only a large object is not empty" || flunk "restore: empty check (lo)" "$(last)"; }
 
@@ -309,7 +332,12 @@ begin
   perform '\$other\$';
 SET search_path = pg_catalog;
 end \$function\$" >/dev/null
-( source "$HERE/lib.sh"; [ "$(schema_text "$R")" != "$(schema_text "$TG")" ] ) && pass "schema: a different \$tag\$ inside a body cannot hide a later change" || flunk "schema: nested-tag change hidden"
+( source "$HERE/lib.sh"; [ "$(schema_text "$R")" != "$(schema_text "$TG")" ] ) && pass "schema: a different \$tag\$ inside a body cannot hide a later change, with a quoted \$function\$ earlier in the dump" || flunk "schema: nested-tag change hidden"
+fresh_target; pg_dump "$R" --schema-only | psql "$TG" -XAtq >/dev/null 2>&1
+q "$TG" "comment on table agents is 'line one
+SET x = 2;
+end'" >/dev/null
+( source "$HERE/lib.sh"; [ "$(schema_text "$R")" != "$(schema_text "$TG")" ] ) && pass "schema: a SET-like line inside a multi-line string literal is compared, not dropped" || flunk "schema: string-literal change hidden"
 
 echo "TEST SUMMARY $okn ok, $badn failed"
 for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done

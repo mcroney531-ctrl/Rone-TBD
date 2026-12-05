@@ -9,15 +9,17 @@
 #      can be holding privileges this run is about to remove or verify);
 #   2. if relay_backup already exists, audit it BEFORE changing anything and refuse if it holds anything
 #      this run would not remove (direct grants, memberships, per-database role settings, parameter grants);
-#   3. ONE transaction: print the exact before-state of everything about to be revoked and the reversal SQL
-#      (read inside the same transaction, so it can't go stale); refuse if any of those PUBLIC permissions
+#   3. ONE transaction that first locks pg_database, pg_authid and pg_proc against concurrent change and
+#      re-checks the assumptions above under those locks; then prints the exact before-state of everything
+#      about to be revoked and the reversal SQL (consistent with what is revoked); refuses if any of those PUBLIC permissions
 #      came from a grantor other than the object's owner (an owner-run reversal would then not be exact);
 #      then the role (login, connection limit 2, no attributes, settings reset to the read-only default),
 #      CONNECT on this database, USAGE on public, SELECT on its tables and sequences (and future ones),
 #      REVOKE EXECUTE on the large-object creators FROM PUBLIC in this database, and
 #      REVOKE CONNECT FROM PUBLIC on every other database, template databases included;
-#   4. verify (verify-role.sh). If verification fails: the role's LOGIN is removed AND every relay_backup
-#      session is terminated. The PUBLIC revocations stay in place (they only remove access).
+#   4. verify (verify-role.sh). If verification fails: the role's LOGIN is removed, every relay_backup
+#      session is terminated and waited for, and setup confirms none remains (or says how many do).
+#      The PUBLIC revocations stay in place (they only remove access).
 # The superuser that owns the database is unaffected by PUBLIC revocations.
 source "$(dirname "$0")/lib.sh"
 ROLE=relay_backup
@@ -68,7 +70,29 @@ if [ "$(psql "$O" -XAtq -c "select count(*) from pg_roles where rolname = '$ROLE
 fi
 
 # ---------- 3. one transaction: before-state + reversal, then the changes ----------
-out="$(psql "$O" -XAtq -1 -v ON_ERROR_STOP=1 -v pw="$BACKUP_ROLE_PASSWORD" 2>&1 <<SQL
+# The transaction as a function, so it can be retried as a whole: it is all-or-nothing, and every attempt
+# re-reads the before-state under its own locks.
+apply_tx() { psql "$O" -XAtq -1 -v ON_ERROR_STOP=1 -v pw="$BACKUP_ROLE_PASSWORD" 2>&1 <<SQL
+-- Freeze the catalogs this transaction reads and changes. Under READ COMMITTED each statement would
+-- otherwise see newly committed grants, so the before-state, the reversal and the revocations could
+-- disagree. While these locks are held, no other session can GRANT or REVOKE on a database or function,
+-- or create or alter a role, until this transaction ends; a session already doing so makes this one
+-- wait (up to lock_timeout) and then read its committed result. The locks last milliseconds.
+set local lock_timeout = '30s';
+lock table pg_catalog.pg_database, pg_catalog.pg_authid, pg_catalog.pg_proc in share row exclusive mode;
+-- The assumptions, re-checked under the locks.
+do \$asm\$ begin
+  if exists (select 1 from pg_roles where rolcanlogin and not rolsuper and rolname <> 'relay_backup') then
+    raise exception 'another non-superuser login role exists; review the PUBLIC revocations by hand';
+  end if;
+  if exists (select 1 from pg_stat_activity a join pg_roles r on r.rolname = a.usename
+              where a.datname = current_database() and not r.rolsuper and a.usename <> 'relay_backup') then
+    raise exception 'a non-superuser session is connected to this database';
+  end if;
+  if exists (select 1 from pg_stat_activity where usename = 'relay_backup') then
+    raise exception 'a relay_backup session is connected';
+  end if;
+end \$asm\$;
 -- The reversal re-grants to PUBLIC only what PUBLIC held, as the owner. That is exact only if every PUBLIC
 -- entry on these objects was granted by the owner; refuse otherwise.
 do \$chk\$ begin
@@ -111,16 +135,31 @@ revoke execute on function lo_create(oid), lo_creat(integer), lo_from_bytea(oid,
 select format('revoke connect on database %I from public', datname)
   from pg_database where datname <> current_database() \gexec
 SQL
-)" || { while IFS= read -r line; do log "$line"; done <<<"$out"; log "SETUP FAILED: the transaction was rolled back; nothing was changed"; exit 1; }
+}
+for attempt in 1 2 3; do
+  rc=0; out="$(apply_tx)" || rc=$?
+  [ "$rc" = 0 ] && break
+  if [ "$attempt" -lt 3 ] && grep -qE 'tuple concurrently updated|could not obtain lock|lock timeout' <<<"$out"; then
+    log "a concurrent catalog change interrupted the transaction (rolled back); retrying ($attempt/3)"; sleep 1; continue
+  fi
+  while IFS= read -r line; do log "$line"; done <<<"$out"; log "SETUP FAILED: the transaction was rolled back; nothing was changed"; exit 1
+done
 while IFS= read -r line; do [ -n "$line" ] && log "$line"; done <<<"$out"
 log "role $ROLE created or updated in database $(psql "$O" -XAtq -c 'select current_database()') (one transaction)"
 
 # ---------- 4. verify; on failure, shut the role out completely ----------
 rc=0; BACKUP_DATABASE_URL="$(backup_url)" bash "$BACKUP_HOME/verify-role.sh" || rc=$?
 if [ "$rc" != 0 ]; then
-  if psql "$O" -XAtq -v ON_ERROR_STOP=1 -c "alter role $ROLE nologin" \
-       -c "select count(pg_terminate_backend(pid)) from pg_stat_activity where usename = '$ROLE'" >/dev/null; then
-    log "verification FAILED: $ROLE can no longer log in and its sessions were terminated. Fix the reported grants, then re-run setup."
+  # NOLOGIN first, so no new session can appear; then terminate each session and wait (up to 5 s each)
+  # for it to actually exit; then confirm none remain.
+  if psql "$O" -XAtq -v ON_ERROR_STOP=1 -c "alter role $ROLE nologin" >/dev/null; then
+    psql "$O" -XAtq -c "select pg_terminate_backend(pid, 5000) from pg_stat_activity where usename = '$ROLE'" >/dev/null 2>&1 || true
+    left="$(psql "$O" -XAtq -c "select count(*) from pg_stat_activity where usename = '$ROLE'" 2>/dev/null || echo unknown)"
+    if [ "$left" = 0 ]; then
+      log "verification FAILED: $ROLE can no longer log in, and no $ROLE session remains (confirmed). Fix the reported grants, then re-run setup."
+    else
+      log "verification FAILED: $ROLE can no longer log in, but $left $ROLE session(s) are still present; terminate them by hand now"
+    fi
   else
     log "verification FAILED and $ROLE could not be disabled: remove its LOGIN and terminate its sessions by hand now"
   fi

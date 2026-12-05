@@ -104,6 +104,7 @@ SQL_LEDGER="select coalesce(json_agg(filename order by filename), '[]') from sch
 # Count of user-created objects in the current database: anything with an OID at or above
 # FirstNormalObjectId (16384) in any per-database object catalog. initdb's own objects (pg_catalog,
 # information_schema, the public schema, plpgsql) are all below it, so an empty database reports 0.
+# Subscriptions live in a shared catalog but belong to one database (subdbid), so they count too.
 SQL_USER_OBJECTS="select (select count(*) from pg_namespace where oid >= 16384) + (select count(*) from pg_class where oid >= 16384)
   + (select count(*) from pg_type where oid >= 16384) + (select count(*) from pg_proc where oid >= 16384)
   + (select count(*) from pg_collation where oid >= 16384) + (select count(*) from pg_conversion where oid >= 16384)
@@ -116,7 +117,8 @@ SQL_USER_OBJECTS="select (select count(*) from pg_namespace where oid >= 16384) 
   + (select count(*) from pg_event_trigger where oid >= 16384) + (select count(*) from pg_publication where oid >= 16384)
   + (select count(*) from pg_foreign_data_wrapper where oid >= 16384) + (select count(*) from pg_foreign_server where oid >= 16384)
   + (select count(*) from pg_user_mapping where oid >= 16384) + (select count(*) from pg_default_acl where oid >= 16384)
-  + (select count(*) from pg_statistic_ext where oid >= 16384) + (select count(*) from pg_largeobject_metadata)"
+  + (select count(*) from pg_statistic_ext where oid >= 16384) + (select count(*) from pg_largeobject_metadata)
+  + (select count(*) from pg_subscription where subdbid = (select oid from pg_database where datname = current_database()))"
 
 # Sequence safety invariant. Sequence state is outside MVCC snapshots, so it is never compared for
 # equality. For each sequence in public: the next value it will actually hand out (from the sequence's
@@ -160,23 +162,46 @@ SQL
 # their random key), and only outside dollar-quoted function bodies, which are compared verbatim.
 schema_text() {
   pg_dump "$1" --schema-only --no-owner --no-acl ${2:+--snapshot="$2"} | awk '
-    # tag: the dollar-quote delimiter that opened the current body ("" when outside any body). Only that
-    # exact delimiter closes it, so a different $tag$ inside a body (in a string, say) cannot end it early.
+    # A small SQL scanner. State carried across lines:
+    #   tag  the dollar-quote delimiter of the body we are inside ("" if none); only that exact tag ends it
+    #   q    "s" inside a single-quoted string ("e" for an E-string, where backslash escapes), "d" inside a
+    #        double-quoted identifier, "" otherwise
+    # Dollar tags inside strings or identifiers, or glued to an identifier, are not delimiters. Boilerplate
+    # is filtered only from lines that start outside any body, string or identifier.
+    function scan(line,   i, n, c, prev, rest) {
+      n = length(line); i = 1
+      while (i <= n) {
+        c = substr(line, i, 1)
+        if (tag != "") {
+          if (c == "$" && substr(line, i, length(tag)) == tag) { i += length(tag); tag = ""; continue }
+          i++; continue
+        }
+        if (q == "s" || q == "e") {
+          if (q == "e" && c == "\\") { i += 2; continue }
+          if (c == "\047") q = ""
+          i++; continue
+        }
+        if (q == "d") { if (c == "\"") q = ""; i++; continue }
+        if (c == "-" && substr(line, i, 2) == "--") break
+        prev = (i > 1) ? substr(line, i - 1, 1) : ""
+        if (c == "\047") { q = (prev == "E" || prev == "e") ? "e" : "s"; i++; continue }
+        if (c == "\"") { q = "d"; i++; continue }
+        if (c == "$" && prev !~ /[A-Za-z0-9_$]/) {
+          rest = substr(line, i)
+          if (match(rest, /^\$([A-Za-z_][A-Za-z_0-9]*)?\$/)) { tag = substr(rest, 1, RLENGTH); i += RLENGTH; continue }
+        }
+        i++
+      }
+    }
     {
       line = $0
-      if (tag == "") {
+      if (tag == "" && q == "") {
         if (line == "" || line == "--" || line ~ /^-- /) next
         if (line ~ /^\\(restrict|unrestrict) [A-Za-z0-9]+$/) next
         if (line ~ /^SET [a-z_]+ = .*;$/) next
         if (line ~ /^SELECT pg_catalog\.set_config\(.search_path., .., false\);$/) next
       }
       print line
-      rest = line
-      while (match(rest, /\$[A-Za-z_][A-Za-z_0-9]*\$|\$\$/)) {
-        t = substr(rest, RSTART, RLENGTH)
-        if (tag == "") tag = t
-        else if (t == tag) tag = ""
-        rest = substr(rest, RSTART + RLENGTH)
-      }
+      scan(line)
     }'
 }

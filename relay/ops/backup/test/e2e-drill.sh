@@ -29,9 +29,34 @@ insert into messages (idempotency_key, request_hash, project_id, thread_id, from
   select 'k' || g, 'h' || g, 'e2e-p', 't1', 'e2e-claude', 'e2e-gpt', jsonb_build_object('n', g) from generate_series(1, 40) g;
 insert into events (project_id, actor_agent_id, kind, payload) select 'e2e-p', 'e2e-claude', 'note', jsonb_build_object('n', g) from generate_series(1, 120) g;
 SQL
-counts() { psql "$1" -XAtqc "select (select count(*) from agents) || ' agents, ' || (select count(*) from messages) || ' messages, ' || (select count(*) from events) || ' events'"; }
+# When the OAuth schema (008) is present, put at least one row in every OAuth and owner table, so the
+# drill's credential handling is exercised on populated tables.
+psql "$SRC" -XAtq -v ON_ERROR_STOP=1 <<'SQL' || die "seeding OAuth tables failed"
+do $seed$ begin
+  if to_regclass('public.oauth_clients') is null then return; end if;
+  insert into oauth_clients (client_id, client_name, redirect_uris, metadata) values ('e2e-client', 'E2E client', '["https://example.invalid/cb"]', '{}');
+  insert into oauth_grants (grant_id, agent_id, client_id, scopes, resource) values ('e2e-grant', 'e2e-gpt', 'e2e-client', array['relay'], 'https://relay.invalid/mcp');
+  insert into oauth_codes (code_hash, client_id, agent_id, scopes, redirect_uri, code_challenge, resource, expires_at)
+    values (md5('e2e-code'), 'e2e-client', 'e2e-gpt', array['relay'], 'https://example.invalid/cb', 'challenge', 'https://relay.invalid/mcp', now() + interval '5 minutes');
+  insert into oauth_access_tokens (token_hash, grant_id, expires_at) values (md5('e2e-access'), 'e2e-grant', now() + interval '1 hour');
+  insert into oauth_refresh_tokens (token_hash, grant_id, status) values (md5('e2e-refresh'), 'e2e-grant', 'active');
+  insert into oauth_grant_sessions (grant_id, fingerprint) values ('e2e-grant', 'e2e-fingerprint');
+  insert into oauth_pending_requests (request_hash, client_id, redirect_uri, code_challenge, scopes, resource, expires_at)
+    values (md5('e2e-pending'), 'e2e-client', 'https://example.invalid/cb', 'challenge', array['relay'], 'https://relay.invalid/mcp', now() + interval '5 minutes');
+  insert into owner_passkeys (credential_id, public_key) values ('e2e-passkey', '\x0102'::bytea);
+  insert into owner_enrollment_codes (code_hash, purpose, expires_at) values (md5('e2e-enroll'), 'enroll', now() + interval '10 minutes');
+  insert into owner_sessions (session_hash, expires_at) values (md5('e2e-session'), now() + interval '1 day');
+  insert into webauthn_challenges (challenge, purpose, bound_to, expires_at) values (md5('e2e-challenge'), 'login', 'owner', now() + interval '5 minutes');
+  insert into audit_log (kind, actor) values ('e2e', 'e2e');
+end $seed$;
+SQL
+# Exact row count of every table in public, as one JSON object.
+COUNTS_SQL="select 'select coalesce(json_object_agg(t, n), ''{}'') from (' || coalesce(string_agg(format('select %L t, count(*) n from public.%I', c.relname, c.relname), ' union all ' order by c.relname), 'select null::text t, 0::bigint n where false') || ') s' from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','p')"
+counts() { psql "$1" -XAtq -v ON_ERROR_STOP=1 -c "$(psql "$1" -XAtq -v ON_ERROR_STOP=1 -c "$COUNTS_SQL")"; }
+CRED="$(awk '$1 == "credential" { print $2 }' "$HERE/tables.inventory" | jq -R . | jq -sc .)"
 SRC_COUNTS="$(counts "$SRC")" || die "could not count source rows"
-log "source rows: $SRC_COUNTS, $(psql "$SRC" -XAtqc 'select count(*) from agent_credentials') credentials"
+log "source rows: $(jq -c . <<<"$SRC_COUNTS")"
+log "populated credential tables in the source: $(jq -r --argjson c "$CRED" '[to_entries[] | select(.key as $k | $c | index($k)) | select(.value > 0) | .key] | length' <<<"$SRC_COUNTS") of $(jq -r --argjson c "$CRED" '[keys[] | select(. as $k | $c | index($k))] | length' <<<"$SRC_COUNTS") present"
 
 log "--- keys (test only: the owner key stands in for Rone's and is generated here)"
 K="$(mktemp -d)"; mkdir -p "$K/r2/nightly" "$K/r2/drill" "$K/r2/status"
@@ -65,11 +90,13 @@ grep -v "ONE-TIME PUBLIC KEY" "$K/restore.log" | sed 's/^/E2E restore | /'
 [ "$rc" = 0 ] || die "restore exited $rc"
 
 TGT_COUNTS="$(counts "$TGT")" || die "could not count target rows"
-CREDS="$(psql "$TGT" -XAtqc 'select count(*) from agent_credentials')" || die "could not count target credentials"
 MARKER="$(psql "$TGT" -XAtqc 'select count(*) from drill_meta.verified')" || die "no drill marker"
-log "target after drill: $TGT_COUNTS, $CREDS credentials, marker=$MARKER"
-[ "$TGT_COUNTS" = "$SRC_COUNTS" ] || die "target rows ($TGT_COUNTS) differ from source ($SRC_COUNTS)"
-[ "$CREDS" = 0 ] || die "credentials present in the drill target"
+log "target rows after drill: $(jq -c . <<<"$TGT_COUNTS"), marker=$MARKER"
+# Credential tables must be empty; every other table must match the source exactly.
+EXPECTED="$(jq -c --argjson c "$CRED" 'with_entries(if (.key as $k | $c | index($k)) then .value = 0 else . end)' <<<"$SRC_COUNTS")"
+[ "$(jq -S . <<<"$TGT_COUNTS")" = "$(jq -S . <<<"$EXPECTED")" ] \
+  || die "target differs from expectation: $(jq -c -n --argjson a "$EXPECTED" --argjson b "$TGT_COUNTS" '[($a + $b) | keys[] as $k | select($a[$k] != $b[$k]) | {($k): [$a[$k], $b[$k]]}]')"
+log "every credential table empty, every data table equal to the source"
 [ "$MARKER" = 1 ] || die "drill marker missing"
 rm -rf "$K"
 log "PASS (ready for smoke)"
