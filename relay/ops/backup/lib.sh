@@ -46,17 +46,19 @@ r2_exists() {
 # One SigV4-signed PUT of FILE to KEY. Sets R2_LAST_STATUS to the HTTP status ("000" if no response
 # arrived). Credentials reach curl through its config on stdin, never its argument list; curl's own
 # output and error text are discarded, so neither the signed request nor the account endpoint can reach
-# a log. No retries: a retry could hide an ambiguous outcome.
+# a log. No retries: a retry could hide an ambiguous outcome. -q (which must be curl's first argument)
+# stops curl loading any default config (.curlrc), which could add retries, tracing or extra output;
+# and only an exact three-digit status is accepted, anything else is treated as no response.
 R2_LAST_STATUS=""
 r2_signed_put() { # r2_signed_put FILE KEY MAX_SECONDS [create-only]
   local inm=() code
   [[ "$2" =~ ^[A-Za-z0-9._/-]+$ ]] || { R2_LAST_STATUS="bad-key"; return 1; }
   [ "${4:-}" = create-only ] && inm=(-H "If-None-Match: *")
   code="$(printf 'user = "%s:%s"\n' "${R2_ACCESS_KEY_ID:-}" "${R2_SECRET_ACCESS_KEY:-}" \
-    | curl -K - -sS -o /dev/null -w '%{http_code}' --max-time "$3" --aws-sigv4 "aws:amz:auto:s3" \
+    | curl -q -K - -sS -o /dev/null -w '%{http_code}' --max-time "$3" --aws-sigv4 "aws:amz:auto:s3" \
         -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "${inm[@]}" -X PUT -T "$1" \
         "${R2_ENDPOINT%/}/$R2_BUCKET/$2" 2>/dev/null)" || true
-  R2_LAST_STATUS="${code:-000}"
+  [[ "$code" =~ ^[0-9]{3}$ ]] && R2_LAST_STATUS="$code" || R2_LAST_STATUS=000
 }
 # Create-only upload. Returns 0 created (HTTP 200); 1 refused because an object already exists (412 from
 # If-None-Match, or 409 from the bucket lock); 2 any other outcome, including no response. Outcome 2 is
@@ -66,8 +68,10 @@ r2_signed_put() { # r2_signed_put FILE KEY MAX_SECONDS [create-only]
 # When R2_ROOT is a local directory (the test suites), the same contract is implemented on the filesystem.
 r2_put_new() {
   if [[ "$R2_ROOT" != r2:* ]]; then
-    [ ! -e "$R2_ROOT/$2" ] || { R2_LAST_STATUS=412; return 1; }
-    mkdir -p "$(dirname "$R2_ROOT/$2")" && cp "$1" "$R2_ROOT/$2" && { R2_LAST_STATUS=200; return 0; }
+    # Exclusive create (O_EXCL via noclobber): concurrent writers cannot both succeed.
+    mkdir -p "$(dirname "$R2_ROOT/$2")" || { R2_LAST_STATUS=000; return 2; }
+    if ( set -C; cat "$1" > "$R2_ROOT/$2" ) 2>/dev/null; then R2_LAST_STATUS=200; return 0; fi
+    [ -e "$R2_ROOT/$2" ] && { R2_LAST_STATUS=412; return 1; }
     R2_LAST_STATUS=000; return 2
   fi
   r2_signed_put "$1" "$2" 600 create-only

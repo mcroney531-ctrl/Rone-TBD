@@ -471,11 +471,12 @@ contract() { # contract <http code>: prints r2_put_new's return code
     bash -c 'source "'"$HERE"'/lib.sh"; set +e; echo x > "'"$T"'/up"; r2_put_new "'"$T"'/up" nightly/x.tar.age; echo "$?:$R2_LAST_STATUS"'
 }
 rm -f "$T/fakecurl/argv" "$T/fakecurl/stdin"
-got="$(for c in 200 412 409 000 500 501; do contract $c; done | tr '\n' ' ')"
-[ "$got" = "0:200 1:412 1:409 2:000 2:500 2:501 " ] && pass "upload: 200 created, 412/409 refused as existing, no response or any other status reported as uncertain ($got)" \
+got="$(for c in 200 412 409 000 500 501 200200 '200 extra'; do contract "$c"; done | tr '\n' ' ')"
+[ "$got" = "0:200 1:412 1:409 2:000 2:500 2:501 2:000 2:000 " ] && pass "upload: 200 created, 412/409 refused as existing, no response or any other status reported as uncertain ($got)" \
   || flunk "upload: status mapping ($got)"
 ! grep -qE 'KEYIDsecretish|SECRETvalue123' "$T/fakecurl/argv" && grep -q 'If-None-Match: \*' "$T/fakecurl/argv" && grep -q 'user = "KEYIDsecretish:SECRETvalue123"' "$T/fakecurl/stdin" \
-  && pass "upload: credentials reach curl only through its config on stdin, never its arguments; create-only header sent" \
+  && ! grep -qv '^-q ' "$T/fakecurl/argv" \
+  && pass "upload: credentials reach curl only through its config on stdin, never its arguments; -q is always curl's first argument (no default config); create-only header sent" \
   || flunk "upload: credential handling" "$(sed 's/^/error argv: /' "$T/fakecurl/argv" | head -2)"
 got="$(FAKE_DIR="$T/fakecurl" FAKE_CODE=200 PATH="$T/fakecurl:$PATH" R2_ROOT=r2:fs-relay-backups bash -c 'source "'"$HERE"'/lib.sh"; set +e; r2_put_new /dev/null "bad key"; echo "$?:$R2_LAST_STATUS"')"
 [ "$got" = "2:bad-key" ] && pass "upload: a key outside [A-Za-z0-9._/-] is refused before any request" || flunk "upload: bad key ($got)"
@@ -483,6 +484,16 @@ got="$(FAKE_DIR="$T/fakecurl" FAKE_CODE=200 PATH="$T/fakecurl:$PATH" R2_ROOT=r2:
 rm -rf "$T/seam"; mkdir -p "$T/seam"; echo a > "$T/sa"
 got="$(R2_ROOT="$T/seam" bash -c 'source "'"$HERE"'/lib.sh"; set +e; r2_put_new "'"$T"'/sa" nightly/k; a=$?; r2_put_new "'"$T"'/sa" nightly/k; echo "$a:$?"')"
 [ "$got" = "0:1" ] && pass "upload: the local-directory seam is create-only too" || flunk "upload: local seam ($got)"
+# Concurrent writers to one key in the seam: exactly one succeeds, and the key holds that writer's content.
+rm -rf "$T/seam2"; mkdir -p "$T/seam2/out"
+for i in $(seq 1 20); do echo "writer $i" > "$T/seam2/in$i"; done
+for i in $(seq 1 20); do
+  ( R2_ROOT="$T/seam2" bash -c 'source "'"$HERE"'/lib.sh"; set +e; r2_put_new "'"$T"'/seam2/in'"$i"'" nightly/race; echo $?' > "$T/seam2/out/$i" ) &
+done; wait
+wins="$(grep -lx 0 "$T"/seam2/out/* | wc -l)"; winner="$(grep -lx 0 "$T"/seam2/out/* | head -1 | xargs -r basename)"
+[ "$wins" = 1 ] && [ "$(cat "$T/seam2/nightly/race")" = "writer $winner" ] && [ "$(grep -lx 1 "$T"/seam2/out/* | wc -l)" = 19 ] \
+  && pass "upload: 20 concurrent writers to one key in the seam: exactly one created it, 19 refused, content is the winner's" \
+  || flunk "upload: seam race (wins=$wins)"
 
 echo "TEST SUMMARY $okn ok, $badn failed"
 for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done
