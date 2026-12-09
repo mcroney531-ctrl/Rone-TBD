@@ -504,6 +504,15 @@ got="$(R2_ROOT="$T/seam3" bash -c 'source "'"$HERE"'/lib.sh"; set +e
 [ "$got" = "2:000 1:412 1:412" ] && [ ! -e "$T/seam3/nightly/m" ] && [ "$(cat "$T/seam3/nightly/reg")" = old ] && [ -L "$T/seam3/nightly/dev" ] \
   && pass "upload: seam classifies a missing source as uncertain (nothing created) and any existing destination, symlink or file, as exists ($got)" \
   || flunk "upload: seam failure classification ($got)"
+# A symlink swapped in at the destination after the existence check (simulated by planting it just before
+# the publish step) is never written through: the seam reports "exists" and the symlink's target is unchanged.
+rm -rf "$T/seam4"; mkdir -p "$T/seam4/nightly"; echo victim > "$T/seam4/victim"; echo new > "$T/seam4/src"
+got="$(R2_ROOT="$T/seam4" bash -c 'source "'"$HERE"'/lib.sh"; set +e
+  ln() { [ "$1" = -T ] && command ln -s "'"$T"'/seam4/victim" "$3"; command ln "$@"; }
+  r2_put_new "'"$T"'/seam4/src" nightly/swap; echo "$?:$R2_LAST_STATUS"')"
+[ "$got" = "1:412" ] && [ "$(cat "$T/seam4/victim")" = victim ] && [ -z "$(ls -A "$T/seam4/.staging")" ] \
+  && pass "upload: a symlink swapped in at the seam destination before publish is not written through ($got, target unchanged, no staging left)" \
+  || flunk "upload: seam symlink swap ($got, victim: $(cat "$T/seam4/victim"))"
 
 echo "TEST SUMMARY $okn ok, $badn failed"
 for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done

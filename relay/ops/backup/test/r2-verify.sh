@@ -10,7 +10,7 @@ OUT="$(mktemp)"; pass=0; fail=0; CREATED=()
 ok() { echo "R2VERIFY ok   $1"; pass=$((pass+1)); }; bad() { echo "R2VERIFY FAIL $1"; fail=$((fail+1)); }
 sha() { sha256sum "$1" | cut -c1-64; }
 absent() { local r=0; r2_exists "$1" || r=$?; [ "$r" = 1 ]; }   # 1 = listed and not present (2 = listing failed)
-W="$(mktemp -d)"; TS="$(date -u +%Y%m%dT%H%M%SZ)"
+W="$(mktemp -d)"; TS="$(date -u +%Y%m%dT%H%M%SZ)-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"   # 128-bit run id: no two runs share a key
 echo "R2VERIFY start $TS commit=${RAILWAY_GIT_COMMIT_SHA:-?} curl $(curl --version | head -1 | awk '{print $2}')"
 head -c 8192 /dev/urandom > "$W/a"; head -c 8192 /dev/urandom > "$W/b"; A="$(sha "$W/a")"
 
@@ -43,17 +43,22 @@ fi
 S="drill/R2VERIFY-status-$TS.json"
 echo '{"n":1}' > "$W/s1"; echo '{"n":2}' > "$W/s2"
 if absent "$S"; then
-  r2_put_status "$W/s1" "$S" && s1=$R2_LAST_STATUS && CREATED+=("$S") && r2_put_status "$W/s2" "$S" && s2=$R2_LAST_STATUS \
-    && r2_get "$S" "$W/s3" 2>/dev/null && [ "$(cat "$W/s3")" = '{"n":2}' ] \
-    && ok "status PUT writes and overwrites (HTTP $s1, $s2)" || bad "status PUT (HTTP ${s1:-?}, ${s2:-?}, last $R2_LAST_STATUS)"
+  # Claim the key with a create-only PUT first: only then is it this run's to overwrite and delete.
+  rc=0; r2_put_new "$W/s1" "$S" || rc=$?
+  if [ "$rc" = 0 ]; then
+    CREATED+=("$S"); s1=$R2_LAST_STATUS
+    r2_put_status "$W/s2" "$S" && s2=$R2_LAST_STATUS && r2_get "$S" "$W/s3" 2>/dev/null && [ "$(cat "$W/s3")" = '{"n":2}' ] \
+      && ok "status PUT writes and overwrites (HTTP $s1, $s2)" || bad "status PUT overwrite (HTTP $s1, ${s2:-?}, last $R2_LAST_STATUS)"
+  else bad "status key $S could not be claimed (rc=$rc HTTP $R2_LAST_STATUS); not overwritten, not deleted"; fi
 else bad "status key $S was not confirmed absent beforehand; not written, not deleted"; fi
 
 # 5. no response: a request cut off by a tiny timeout is reported as uncertain, not as success or refusal
 TK="drill/R2VERIFY-timeout-$TS.bin"
 if absent "$TK"; then
   ( R2_LAST_STATUS=""; r2_signed_put "$W/a" "$TK" 0.001 create-only; echo "$R2_LAST_STATUS" > "$W/t" )
-  # A cut-off request may or may not have stored the object; only because it was absent before is it ours to remove.
-  ex2=0; r2_exists "$TK" || ex2=$?; [ "$ex2" = 0 ] && CREATED+=("$TK")
+  # A cut-off request may or may not have stored the object. It is ours to remove only if it holds this
+  # run's random payload byte for byte (sha256), whatever status the request reported.
+  r2_get "$TK" "$W/t2" 2>/dev/null && [ "$(sha "$W/t2")" = "$A" ] && CREATED+=("$TK")
 else echo "skip" > "$W/t"; bad "timeout key $TK was not confirmed absent beforehand; not attempted"; fi
 t="$(cat "$W/t")"; [ "$t" = skip ] || case "$t" in 200|412|409) bad "cut-off request reported $t" ;; *) ok "cut-off request reports HTTP $t, which r2_put_new maps to uncertain (rc=2); nothing deleted" ;; esac
 

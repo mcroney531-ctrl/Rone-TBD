@@ -1,0 +1,18 @@
+# Mock runs of test/r2-verify.sh after Codex's review of 4ac51a0 (only its library, od and date substituted).
+# D: two runs started in the same second, concurrently -> distinct run ids, each touches only its own keys.
+# E: forced key collision (fixed run id, listing reports absent) with another run's status and timeout objects
+#    present -> status claim refused (412), no overwrite; timeout object not ours (sha256 mismatch), not deleted.
+== D
+run id: 20261209T162958Z-7685edd40276c189a1f37f4082b60fb9
+run id: 20261209T162958Z-952211d8168f38abacfe6de58ea52184
+status keys claimed: 2, unique: 2
+deletes: 4, unique: 4
+== E
+exit=1
+R2VERIFY FAIL status key drill/R2VERIFY-status-20261209T060000Z-deadbeefdeadbeefdeadbeefdeadbeef.json could not be claimed (rc=1 HTTP 412); not overwritten, not deleted
+R2VERIFY ok   cut-off request reports HTTP 000, which r2_put_new maps to uncertain (rc=2); nothing deleted
+R2VERIFY RESULT: FAIL
+status object after: other-status; timeout object after: other-timeout
+PUT_STATUS calls: 0
+deletes:
+  DEL drill/R2VERIFY-20261209T060000Z-deadbeefdeadbeefdeadbeefdeadbeef.bin

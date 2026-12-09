@@ -72,15 +72,17 @@ r2_put_new() {
     # The source must be a readable regular file; anything else is a local failure, not "exists".
     [ -f "$1" ] && [ -r "$1" ] || { R2_LAST_STATUS=000; return 2; }
     mkdir -p "$(dirname "$dest")" || { R2_LAST_STATUS=000; return 2; }
-    # Any existing destination, including a symlink or a device (which noclobber would not stop), exists.
+    # Any existing destination, including a symlink or a device, exists.
     if [ -e "$dest" ] || [ -L "$dest" ]; then R2_LAST_STATUS=412; return 1; fi
-    # Exclusive create first (O_EXCL via noclobber), so concurrent writers cannot both succeed ...
-    if ! ( set -C; : > "$dest" ) 2>/dev/null; then
-      if [ -e "$dest" ] || [ -L "$dest" ]; then R2_LAST_STATUS=412; return 1; fi
-      R2_LAST_STATUS=000; return 2
-    fi
-    # ... then the content. A failure here leaves a partial object: uncertain, like a lost response.
-    cat "$1" > "$dest" 2>/dev/null && { R2_LAST_STATUS=200; return 0; }
+    # Write the content to a private staging file, then publish it with link(2) (ln -T). link never opens
+    # or follows the destination and fails if any name is already there, so concurrent writers cannot both
+    # succeed and nothing is ever written through a symlink or device swapped in at the destination.
+    local stage; mkdir -p "$R2_ROOT/.staging" && stage="$(mktemp "$R2_ROOT/.staging/put.XXXXXXXX")" \
+      || { R2_LAST_STATUS=000; return 2; }
+    if ! cat "$1" > "$stage" 2>/dev/null; then rm -f "$stage"; R2_LAST_STATUS=000; return 2; fi
+    if ln -T "$stage" "$dest" 2>/dev/null; then rm -f "$stage"; R2_LAST_STATUS=200; return 0; fi
+    rm -f "$stage"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then R2_LAST_STATUS=412; return 1; fi
     R2_LAST_STATUS=000; return 2
   fi
   r2_signed_put "$1" "$2" 600 create-only

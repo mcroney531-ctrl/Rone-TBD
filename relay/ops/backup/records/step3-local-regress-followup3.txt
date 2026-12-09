@@ -1,0 +1,70 @@
+# test/regress.sh (with smoke cases), local PostgreSQL 16, at the commit after 4ac51a0. Local-directory stand-in: regression only.
+TEST info: server 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1), age v1.3.1, owner key post-quantum
+TEST ok   setup: creates the role and verifies it (57 checks ok)
+TEST ok   setup: prints the before-state of everything it revokes
+TEST ok   setup: printed reversal restores the prior ACL entries exactly, grantor and grant option included (5 statements, PUBLIC only)
+TEST ok   setup: CONNECT to other databases revoked from PUBLIC
+TEST ok   verify: connection to another database actually refused
+TEST ok   verify: INSERT grant on a later table caught (audit and live attempt)
+TEST ok   verify: column-level UPDATE granted to PUBLIC caught
+TEST ok   verify: CREATE on a non-public schema elsewhere is harmless while CONNECT is refused
+TEST ok   verify: CREATE on non-public schema in another database caught
+TEST ok   verify: large-object creation caught (audit and live attempt)
+TEST ok   verify: executable SECURITY DEFINER routine caught
+TEST ok   setup: CONNECT revoked on template1 too
+TEST ok   verify: reachable template1 is audited (large-object creation there caught)
+TEST ok   verify: template0 (connections disabled) proven refused by a live attempt
+TEST ok   verify: ALTER SYSTEM parameter grant caught
+TEST ok   verify: stored per-database role setting caught
+TEST ok   setup: pre-audit refuses a per-database role setting it would not remove (role left without LOGIN)
+TEST ok   setup: refuses while a relay_backup session is connected
+TEST ok   setup: refuses (transaction rolled back, ACLs unchanged) when a PUBLIC permission came from a delegated grantor
+TEST ok   verify: a database that cannot be inspected fails the check
+TEST ok   setup: re-key over an unsafe role disables its login first, refuses, and changes nothing else (old password refused live)
+TEST ok   setup: a backup URL without a password is refused before any change
+TEST ok   setup: a URL libpq rejects is refused before any change
+TEST ok   setup: a URL whose password is malformed or differs from BACKUP_ROLE_PASSWORD is refused before any change
+TEST ok   setup: a client with the real credentials never gets in while the role is unverified (0 authentications, 0 writes); failed verification leaves LOGIN off and no session
+TEST ok   setup: control: the same probe, admitted with the real password, authenticates and writes 1 row
+TEST ok   setup: re-run after the fix restores the role
+TEST ok   setup: SIGTERM after the transaction committed, repeated during cleanup, leaves LOGIN off, no session, and the real password not installed (checked live)
+TEST ok   setup: signal storm at 21 points across a 6031 ms run: always exactly one SETUP RESULT, and the role's state matches it (21 LOCKED; )
+TEST ok   setup: waits for a concurrent grant (6s, 0 retries), then its reversal matches exactly what it revoked
+TEST ok   backup: succeeds during 200 concurrent inserts
+TEST ok   backup: start and success pinged
+TEST ok   backup: status written outside the locked prefixes
+TEST ok   backup: next value == max (is_called=false) fails, with /fail
+TEST ok   backup: sequence with CACHE > 1 refused as unsupported
+TEST ok   backup: unowned sequence refused as unsupported
+TEST ok   backup: killed snapshot holder fails in 6s, /fail sent, no orphaned session or process
+TEST ok   backup: failure before database access still sends /fail
+TEST ok   backup: signing key not matching the pinned key is refused, with /fail
+TEST ok   restore: drill verified, credentials never committed, marker set, upload removed
+TEST ok   smoke: refuses with an OAuth credential left (agent_credentials empty)
+TEST ok   smoke: refuses a pre-existing credential even under its own drill-smoke name
+TEST ok   smoke: passes its preconditions on a verified, scrubbed drill (exit 1)
+TEST ok   restore: recovery keeps credentials and blocks reopening
+TEST ok   restore: forged archive (correct one-time key, wrong signer) refused; target untouched
+TEST ok   restore: unsigned archive refused; target untouched
+TEST ok   restore: manifest edited after signing refused
+TEST ok   restore: genuine but unselected backup (replay) refused
+TEST ok   restore: verification failure after restore leaves no credentials and no drill marker
+TEST ok   smoke: refuses a drill whose verification failed
+TEST ok   restore: failure inside the restore transaction rolls back everything (no credentials committed)
+TEST ok   restore: target holding only a function is not empty
+TEST ok   restore: target holding only a collation is not empty
+TEST ok   restore: object created during the handoff wait aborts the restore transaction (nothing restored)
+TEST ok   restore: target holding only a (disabled) subscription is not empty
+TEST ok   restore: target holding only a large object is not empty
+TEST ok   schema: a change on a SET-like line inside a function body is detected
+TEST ok   schema: a different $tag$ inside a body cannot hide a later change, with a quoted $function$ earlier in the dump
+TEST ok   schema: a SET-like line inside a multi-line string literal is compared, not dropped
+TEST ok   schema: an identifier like a$b$ is not a dollar-quote delimiter
+TEST ok   upload: 200 created, 412/409 refused as existing, no response or any other status reported as uncertain (0:200 1:412 1:409 2:000 2:500 2:501 2:000 2:000 )
+TEST ok   upload: credentials reach curl only through its config on stdin, never its arguments; -q is always curl's first argument (no default config); create-only header sent
+TEST ok   upload: a key outside [A-Za-z0-9._/-] is refused before any request
+TEST ok   upload: the local-directory seam is create-only too
+TEST ok   upload: 20 concurrent writers to one key in the seam: exactly one created it, 19 refused, content is the winner's
+TEST ok   upload: seam classifies a missing source as uncertain (nothing created) and any existing destination, symlink or file, as exists (2:000 1:412 1:412)
+TEST ok   upload: a symlink swapped in at the seam destination before publish is not written through (1:412, target unchanged, no staging left)
+TEST SUMMARY 67 ok, 0 failed
