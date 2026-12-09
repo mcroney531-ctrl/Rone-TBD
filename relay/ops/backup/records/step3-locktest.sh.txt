@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Step 3 storage-boundary test, run once in the nightly backup service with the job's own R2 credentials.
+# Writes only synthetic objects: nightly/LOCKTEST-not-a-backup-* (locked prefix, expires 35 d) and
+# drill/LOCKTEST-* (unlocked, expires 1 d). Never touches any .tar.age backup except a read-only hash.
+# Prints no credentials: the R2 account host is redacted from every line.
+set -uo pipefail
+export RCLONE_CONFIG_R2_TYPE=s3 RCLONE_CONFIG_R2_PROVIDER=Cloudflare RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
+export RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" RCLONE_CONFIG_R2_ENDPOINT="$R2_ENDPOINT"
+B=fs-relay-backups; R="r2:$B"; HOST="$(sed -E 's#^https?://##; s#/.*##' <<<"$R2_ENDPOINT")"
+red() { sed -e "s#$HOST#<r2-host>#g" -e 's#Credential=[^,]*#Credential=<redacted>#g' -e 's#Signature=[0-9a-f]*#Signature=<redacted>#g'; }
+say() { echo "LOCKTEST $*" | red; }
+W="$(mktemp -d)"; TS="$(date -u +%Y%m%dT%H%M%SZ)"; pass=0; fail=0
+ok() { say "ok   $1"; pass=$((pass+1)); }; bad() { say "FAIL $1"; fail=$((fail+1)); }
+sha() { sha256sum "$1" | cut -c1-64; }
+s3put() { # s3put <file> <key> [if-none-match]: one SigV4-signed PUT; prints the HTTP status
+  local h=(); [ "${3:-}" = inm ] && h=(-H "If-None-Match: *")
+  curl -sS -o "$W/resp" -w '%{http_code}' --aws-sigv4 "aws:amz:auto:s3" --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" \
+    -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "${h[@]}" -X PUT -T "$1" "$R2_ENDPOINT/$B/$2" 2>"$W/curlerr" || echo "curl-error"
+}
+say "start $TS; rclone $(rclone version | head -1 | awk '{print $2}'), curl $(curl --version | head -1 | awk '{print $2}')"
+
+# ---- 0. the first production backup: read-only, must be present and unchanged ----
+FIRST="nightly/2026-12-09T04-03-04Z_ca0ebed8.tar.age"; EXPECT=3d439b5d20889c25bbec7915dab7f75f3eaaa55b624777a10c361e419b810e34
+if rclone copyto "$R/$FIRST" "$W/first" 2>/dev/null && [ "$(sha "$W/first")" = "$EXPECT" ]; then ok "first production backup present, sha256 unchanged ($(stat -c %s "$W/first") bytes)"; else bad "first production backup missing or changed"; fi
+
+# ---- 1. bucket lock on nightly/, with the job credential ----
+K="nightly/LOCKTEST-not-a-backup-$TS.bin"
+head -c 4096 /dev/urandom > "$W/a"; head -c 4096 /dev/urandom > "$W/b"; A="$(sha "$W/a")"
+if rclone copyto "$W/a" "$R/$K" 2>"$W/e1"; then ok "created synthetic object $K"; else bad "could not create the synthetic object: $(tail -1 "$W/e1")"; fi
+rclone copyto "$R/$K" "$W/a2" 2>/dev/null && [ "$(sha "$W/a2")" = "$A" ] && ok "synthetic object reads back with the expected sha256" || bad "synthetic object read-back"
+if rclone deletefile "$R/$K" 2>"$W/e2"; then bad "DELETE was accepted on the locked prefix"; else ok "DELETE refused on the locked prefix ($(grep -oE '[A-Za-z]+: [^,]*' "$W/e2" | tail -1 | red))"; fi
+if rclone copyto "$W/b" "$R/$K" 2>"$W/e3"; then say "note: rclone reported the overwrite as accepted"; else ok "overwrite (rclone) refused ($(grep -oE '[A-Za-z]+: [^,]*' "$W/e3" | tail -1 | red))"; fi
+c="$(s3put "$W/b" "$K")"; [ "$c" = 200 ] && say "note: signed overwrite PUT returned 200" || ok "overwrite (signed PUT) refused: HTTP $c $(grep -oE '<Code>[^<]*' "$W/resp" | head -1)"
+rclone copyto "$R/$K" "$W/a3" 2>/dev/null && [ "$(sha "$W/a3")" = "$A" ] && ok "after delete and overwrite attempts the object is present with its original sha256" || bad "the object is missing or its content changed after delete/overwrite attempts"
+
+# ---- 2. create-only (If-None-Match), independent of the lock: unlocked drill/ prefix ----
+C="drill/LOCKTEST-createonly-$TS.bin"
+c1="$(s3put "$W/a" "$C" inm)"; [ "$c1" = 200 ] && ok "signed create-only PUT of a new key: HTTP 200" || bad "signed create-only PUT of a new key: HTTP $c1 $(grep -oE '<Code>[^<]*' "$W/resp" | head -1) $(red <"$W/curlerr" | head -1)"
+c2="$(s3put "$W/b" "$C" inm)"; [ "$c2" = 412 ] && ok "signed create-only PUT of an existing key refused: HTTP 412 (R2 honours If-None-Match)" || bad "signed create-only PUT of an existing key: HTTP $c2 $(grep -oE '<Code>[^<]*' "$W/resp" | head -1) (expected 412)"
+rclone copyto "$R/$C" "$W/c" 2>/dev/null && [ "$(sha "$W/c")" = "$A" ] && ok "unlocked key still holds the first content" || bad "unlocked key content changed: create-only not honoured"
+D="drill/LOCKTEST-rclone-$TS.bin"
+rclone copyto --header-upload "If-None-Match: *" "$W/a" "$R/$D" 2>/dev/null
+if rclone copyto --header-upload "If-None-Match: *" "$W/b" "$R/$D" 2>"$W/e4"; then say "rclone with --header-upload If-None-Match overwrote an existing unlocked key: rclone does not send the header"; else say "rclone with --header-upload If-None-Match was refused on an existing key"; fi
+grep -q "Don't know how to set key" "$W/e4" && say "rclone logged: Don't know how to set key \"If-None-Match\" on upload"
+
+# ---- 3. the 501: one traced rclone upload of a fresh unlocked key, no extra headers ----
+E="drill/LOCKTEST-trace-$TS.bin"
+rclone copyto -vv --dump headers --retries 1 --low-level-retries 1 "$W/a" "$R/$E" 2>"$W/trace"; rc=$?
+say "trace: rclone exit $rc; request lines and response statuses follow"
+grep -E '^(PUT|POST|GET|HEAD) |^HTTP/|^X-Amz-|^Content-|^Expect|^Transfer-Encoding|NotImplemented|<Code>|Failed|ERROR' "$W/trace" | grep -viE 'authorization|x-amz-security-token' | head -60 | red | sed 's/^/LOCKTEST trace | /'
+
+# ---- clean up the unlocked test objects (expire in 1 day anyway); the locked one cannot be removed ----
+for k in "$C" "$D" "$E"; do rclone deletefile "$R/$k" 2>/dev/null; done
+rm -rf "$W"
+say "RESULT: $pass ok, $fail failed"

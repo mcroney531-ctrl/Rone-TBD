@@ -1,0 +1,81 @@
+# Step 3 evidence so far (2026-12-09), nightly service relay-backup on production, source f23277e.
+# Sanitized: no credentials; the R2 account host is redacted in the test output. Exported from Railway's log API.
+
+## backup run A (first production backup, triggered on demand): deployment ca0ebed8-9fb1-435d-aaab-4cb2ecffe82a
+2026-12-09T04:03:05.949764603Z Starting Container
+2026-12-09T04:03:06.696939517Z BACKUP 04:03:04 key material is held in memory-backed /dev/shm
+2026-12-09T04:03:06.696946847Z BACKUP 04:03:05 start nightly/2026-12-09T04-03-04Z_ca0ebed8.tar.age
+2026-12-09T04:03:07.983130755Z BACKUP 04:03:07 dumped: 327694 bytes, tables=11, rows=640, migrations=5
+2026-12-09T04:03:10.618648686Z BACKUP 04:03:10 verified: restore matches the snapshot (counts, ledger, schema), sequence invariant holds at source and restore
+2026-12-09T04:03:11.610730451Z 2026/12/09 04:03:11 ERROR : 2026-12-09T04-03-04Z_ca0ebed8.tar.age: Failed to copy: NotImplemented: Not Implemented
+2026-12-09T04:03:11.610742153Z 	status code: 501, request id: , host id: 
+2026-12-09T04:03:11.610750322Z 2026/12/09 04:03:11 ERROR : Attempt 1/3 failed with 1 errors and: NotImplemented: Not Implemented
+2026-12-09T04:03:11.610758299Z 2026/12/09 04:03:10 ERROR : 2026-12-09T04-03-04Z_ca0ebed8.tar.age: Don't know how to set key "If-None-Match" on upload
+2026-12-09T04:03:11.610760585Z 	status code: 501, request id: , host id: 
+2026-12-09T04:03:12.721083168Z 2026/12/09 04:03:11 ERROR : Attempt 2/3 succeeded
+2026-12-09T04:03:12.721089120Z BACKUP 04:03:12 uploaded nightly/2026-12-09T04-03-04Z_ca0ebed8.tar.age: 349899 bytes, sha256=3d439b5d20889c25bbec7915dab7f75f3eaaa55b624777a10c361e419b810e34, read back and matched
+2026-12-09T04:03:13.861059691Z 2026/12/09 04:03:13 ERROR : status.json: Failed to copy: NotImplemented: Not Implemented
+2026-12-09T04:03:13.861066750Z 	status code: 501, request id: , host id: 
+2026-12-09T04:03:13.861072095Z 2026/12/09 04:03:13 ERROR : Attempt 1/3 failed with 1 errors and: NotImplemented: Not Implemented
+2026-12-09T04:03:13.861077623Z 	status code: 501, request id: , host id: 
+2026-12-09T04:03:13.861083663Z 2026/12/09 04:03:13 ERROR : Attempt 2/3 succeeded
+2026-12-09T04:03:13.861090071Z BACKUP 04:03:13 DONE nightly/2026-12-09T04-03-04Z_ca0ebed8.tar.age in 9s
+
+## backup run B (unintended: a redeploy reused the previous config snapshot): deployment 700f6dd3-5790-46c6-a237-805a7c2f966d
+2026-12-09T04:13:17.345018551Z Starting Container
+2026-12-09T04:13:17.395750957Z BACKUP 04:13:17 key material is held in memory-backed /dev/shm
+2026-12-09T04:13:17.589469947Z BACKUP 04:13:17 start nightly/2026-12-09T04-13-17Z_700f6dd3.tar.age
+2026-12-09T04:13:18.377120805Z BACKUP 04:13:18 dumped: 327694 bytes, tables=11, rows=640, migrations=5
+2026-12-09T04:13:19.608872082Z BACKUP 04:13:19 verified: restore matches the snapshot (counts, ledger, schema), sequence invariant holds at source and restore
+2026-12-09T04:13:20.472207677Z 2026/12/09 04:13:20 ERROR : 2026-12-09T04-13-17Z_700f6dd3.tar.age: Don't know how to set key "If-None-Match" on upload
+2026-12-09T04:13:20.666071395Z 2026/12/09 04:13:20 ERROR : 2026-12-09T04-13-17Z_700f6dd3.tar.age: Failed to copy: NotImplemented: Not Implemented
+2026-12-09T04:13:20.666076005Z 	status code: 501, request id: , host id: 
+2026-12-09T04:13:20.666080725Z 2026/12/09 04:13:20 ERROR : Attempt 1/3 failed with 1 errors and: NotImplemented: Not Implemented
+2026-12-09T04:13:20.666086075Z 	status code: 501, request id: , host id: 
+2026-12-09T04:13:20.783210761Z 2026/12/09 04:13:20 ERROR : Attempt 2/3 succeeded
+2026-12-09T04:13:21.555377039Z BACKUP 04:13:21 uploaded nightly/2026-12-09T04-13-17Z_700f6dd3.tar.age: 349899 bytes, sha256=6c3b13fac832831ac3481a0f38556e9dacef59fd33eda97e593a5b8936c91446, read back and matched
+2026-12-09T04:13:21.945140467Z 2026/12/09 04:13:21 ERROR : status.json: Failed to copy: NotImplemented: Not Implemented
+2026-12-09T04:13:21.945145487Z 	status code: 501, request id: , host id: 
+2026-12-09T04:13:21.945148487Z 2026/12/09 04:13:21 ERROR : Attempt 1/3 failed with 1 errors and: NotImplemented: Not Implemented
+2026-12-09T04:13:21.945151787Z 	status code: 501, request id: , host id: 
+2026-12-09T04:13:22.092997733Z 2026/12/09 04:13:22 ERROR : Attempt 2/3 succeeded
+2026-12-09T04:13:22.598795351Z BACKUP 04:13:22 DONE nightly/2026-12-09T04-13-17Z_700f6dd3.tar.age in 5s
+
+## storage-boundary test (lock, create-only, 501 trace): deployment 8f802f0b-2276-4213-bd8b-d3739b799cc4
+2026-12-09T04:14:02.684401106Z Starting Container
+2026-12-09T04:14:06.775987611Z LOCKTEST start 20261209T041401Z; rclone v1.60.1-DEV, curl 8.14.1
+2026-12-09T04:14:06.775995399Z LOCKTEST ok   first production backup present, sha256 unchanged (349899 bytes)
+2026-12-09T04:14:06.776002683Z LOCKTEST ok   created synthetic object nightly/LOCKTEST-not-a-backup-20261209T041401Z.bin
+2026-12-09T04:14:06.776009625Z LOCKTEST ok   synthetic object reads back with the expected sha256
+2026-12-09T04:14:06.776016764Z LOCKTEST ok   DELETE refused on the locked prefix (id: )
+2026-12-09T04:14:06.776023746Z LOCKTEST ok   overwrite (rclone) refused (id: )
+2026-12-09T04:14:10.465552845Z LOCKTEST ok   unlocked key still holds the first content
+2026-12-09T04:14:10.465594627Z LOCKTEST ok   overwrite (signed PUT) refused: HTTP 409 <Code>ObjectLockedByBucketPolicy
+2026-12-09T04:14:10.465601039Z LOCKTEST ok   after delete and overwrite attempts the object is present with its original sha256
+2026-12-09T04:14:10.465608254Z LOCKTEST ok   signed create-only PUT of a new key: HTTP 200
+2026-12-09T04:14:10.465614393Z LOCKTEST ok   signed create-only PUT of an existing key refused: HTTP 412 (R2 honours If-None-Match)
+2026-12-09T04:14:13.457911172Z LOCKTEST rclone with --header-upload If-None-Match overwrote an existing unlocked key: rclone does not send the header
+2026-12-09T04:14:13.457918499Z LOCKTEST rclone logged: Don't know how to set key "If-None-Match" on upload
+2026-12-09T04:14:13.457925338Z LOCKTEST trace: rclone exit 1; request lines and response statuses follow
+2026-12-09T04:14:13.457932394Z LOCKTEST trace | X-Amz-Content-Sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+2026-12-09T04:14:13.457939610Z LOCKTEST trace | X-Amz-Date: 20261209T041410Z
+2026-12-09T04:14:13.457976606Z LOCKTEST trace | Content-Type: text/plain;charset=UTF-8
+2026-12-09T04:14:13.457982705Z LOCKTEST trace | Content-Length: 4096
+2026-12-09T04:14:13.457989166Z LOCKTEST trace | Content-Md5: cONulKW74odfTZtFijEPRw==
+2026-12-09T04:14:13.457995283Z LOCKTEST trace | Content-Type: application/octet-stream
+2026-12-09T04:14:13.458001982Z LOCKTEST trace | X-Amz-Acl: private
+2026-12-09T04:14:13.458011748Z LOCKTEST trace | X-Amz-Content-Sha256: UNSIGNED-PAYLOAD
+2026-12-09T04:14:13.458019520Z LOCKTEST trace | X-Amz-Date: 20261209T041410Z
+2026-12-09T04:14:13.458026128Z LOCKTEST trace | X-Amz-Meta-Mtime: 1796789642.730797149
+2026-12-09T04:14:13.458032607Z LOCKTEST trace | Content-Length: 0
+2026-12-09T04:14:13.458039377Z LOCKTEST trace | Content-Type: text/plain;charset=UTF-8
+2026-12-09T04:14:13.458045818Z LOCKTEST trace | X-Amz-Checksum-Crc64nvme: 5MojWokUTiY=
+2026-12-09T04:14:13.458052475Z LOCKTEST trace | X-Amz-Expiration: expiry-date="Thu, 10 Dec 2026 04:14:11 GMT", rule-id="expire-drill-1d"
+2026-12-09T04:14:13.458058530Z LOCKTEST trace | X-Amz-Version-Id: 7e5da6fdb9767b3692400a2638f4887b
+2026-12-09T04:14:13.458064937Z LOCKTEST trace | X-Amz-Content-Sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+2026-12-09T04:14:16.294944725Z LOCKTEST trace | 2026/12/09 04:14:11 ERROR : Attempt 1/1 failed with 1 errors and: NotImplemented: Not Implemented
+2026-12-09T04:14:16.294959504Z LOCKTEST trace | 2026/12/09 04:14:11 Failed to copyto: NotImplemented: Not Implemented
+2026-12-09T04:14:16.294968947Z LOCKTEST RESULT: 10 ok, 0 failed
+2026-12-09T04:14:16.295235759Z LOCKTEST trace | X-Amz-Date: 20261209T041411Z
+2026-12-09T04:14:16.295242334Z LOCKTEST trace | Content-Type: text/plain;charset=UTF-8
+2026-12-09T04:14:16.295249012Z LOCKTEST trace | 2026/12/09 04:14:11 ERROR : a: Failed to copy: NotImplemented: Not Implemented
