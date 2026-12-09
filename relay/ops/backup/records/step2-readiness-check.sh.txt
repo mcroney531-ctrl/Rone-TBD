@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Step 2 readiness check for a backup service. Runs in the backup image in place of backup.sh.
+# It takes no backup and writes nothing: no database write, no R2 write, no healthchecks ping.
+# It never prints a secret or a connection string: each check prints only ok/FAIL and a label.
+source "${BACKUP_LIB:-/opt/backup/lib.sh}"
+set +e +E; trap - ERR
+ok=0; bad=0
+pass() { echo "READY ok   $1"; ok=$((ok+1)); }
+fail() { echo "READY FAIL $1"; bad=$((bad+1)); }
+chk()  { if eval "$2" >/dev/null 2>&1; then pass "$1"; else fail "$1"; fi; }
+
+echo "READY service=${RAILWAY_SERVICE_NAME:-?} commit=${RAILWAY_GIT_COMMIT_SHA:-?} prefix=${BACKUP_PREFIX:-unset}"
+echo "READY image: $(age --version), $(pg_dump --version), $(rclone version 2>/dev/null | head -1)"
+
+case "${BACKUP_PREFIX:-}" in nightly|pre-migration) pass "BACKUP_PREFIX is nightly or pre-migration" ;; *) fail "BACKUP_PREFIX must be nightly or pre-migration" ;; esac
+for v in BACKUP_DATABASE_URL AGE_RECIPIENT BACKUP_SIGNING_KEY R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_ENDPOINT HC_PING_URL; do
+  [ -n "${!v:-}" ] && pass "$v is set" || fail "$v is not set"
+done
+
+# Encryption: the job can encrypt to Rone's key (it holds no decryption key at all).
+chk "AGE_RECIPIENT is an age key this image can encrypt to" 'case "$AGE_RECIPIENT" in age1*) ;; *) false ;; esac && echo preflight | age -r "$AGE_RECIPIENT" >/dev/null'
+
+# Signing: the sealed key signs, and the signature verifies against the pinned public key.
+chk "a signing public key is pinned in allowed_signers" 'signers_pinned'
+echo "READY pinned key fingerprint: $(grep -E '^fs-relay-backup[[:space:]]' "$ALLOWED_SIGNERS" | awk '{for(i=1;i<=NF;i++) if($i=="ssh-ed25519") print $i" "$(i+1)}' | ssh-keygen -l -f - 2>/dev/null | awk '{print $2}')"
+SECDIR="$(secure_dir 2>/dev/null)"; W="$(mktemp -d)"
+if base64 -d <<<"${BACKUP_SIGNING_KEY:-}" > "$SECDIR/sign.key" 2>/dev/null && [ -s "$SECDIR/sign.key" ]; then
+  pass "BACKUP_SIGNING_KEY is valid base64"
+  echo preflight > "$W/p"
+  chk "BACKUP_SIGNING_KEY signs, and the signature verifies against the pinned key" 'sign_file "$SECDIR/sign.key" "$W/p" && verify_file "$W/p"'
+else
+  fail "BACKUP_SIGNING_KEY is valid base64"; fail "BACKUP_SIGNING_KEY signs, and the signature verifies against the pinned key"
+fi
+rm -rf "$SECDIR" "$W"
+
+# Database: the configured URL is accepted by libpq, logs in as relay_backup, and can read (read-only session).
+chk "BACKUP_DATABASE_URL is a valid libpq URL and the server is reachable" 'pg_isready -q -t 15 -d "$BACKUP_DATABASE_URL"'
+who="$(PGOPTIONS='-c default_transaction_read_only=on' psql "${BACKUP_DATABASE_URL:-}" -XAtq -c 'select current_user' 2>/dev/null)"
+[ "$who" = relay_backup ] && pass "logs in as relay_backup" || fail "logs in as relay_backup"
+chk "relay_backup can read the migration ledger" "PGOPTIONS='-c default_transaction_read_only=on' psql \"\$BACKUP_DATABASE_URL\" -XAtq -v ON_ERROR_STOP=1 -c 'select count(*) from public.schema_migrations'"
+srv="$(PGOPTIONS='-c default_transaction_read_only=on' psql "${BACKUP_DATABASE_URL:-}" -XAtq -c 'show server_version_num' 2>/dev/null)"
+dmp="$(pg_dump --version | grep -oE '[0-9]+\.[0-9]+' | head -1 | awk -F. '{print $1*10000+$2}')"
+[ -n "$srv" ] && [ "$dmp" -ge $(( srv / 10000 * 10000 )) ] && pass "pg_dump ($dmp) is not older than the server's major version ($srv)" || fail "pg_dump version check (server ${srv:-unknown})"
+
+# R2: the credentials and endpoint work. A listing only; nothing is written.
+chk "R2 credentials and endpoint work (read-only listing of the bucket)" 'timeout 60 rclone lsf --max-depth 1 "$R2_ROOT/"'
+
+# Alerts: the URL has the expected form. It is NOT pinged here, so no alert or check-in is generated.
+chk "HC_PING_URL is a healthchecks.io ping URL (not pinged)" '[[ "$HC_PING_URL" =~ ^https://hc-ping\.com/[^[:space:]]+$ ]]'
+
+if [ "$bad" = 0 ]; then echo "READINESS: READY ($ok checks ok). No backup was taken; nothing was written."
+else echo "READINESS: NOT READY ($bad failed, $ok ok). No backup was taken; nothing was written."; fi

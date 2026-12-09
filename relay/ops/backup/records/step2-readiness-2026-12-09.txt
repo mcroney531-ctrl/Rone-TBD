@@ -1,0 +1,54 @@
+# Step 2: readiness checks of the two backup services on production (agent-relay-cockpit), source claude/relay-backup @ f23277e.
+# Start command was a readiness check in place of backup.sh: no backup taken, no database write, no R2 write, no healthchecks ping.
+# Sanitized: the check prints only labels and ok/FAIL; no secrets, URLs or keys. Exported from Railway's log API.
+
+## relay-backup (nightly), deployment 186921bd-24d6-4cb2-b7ab-108124f2da47
+2026-12-09T03:56:36.488183169Z Booting VM for replica 1
+2026-12-09T03:56:39.437474303Z READY service=relay-backup commit=f23277ea28b979de4583293edd47963d5a1428dc prefix=nightly
+2026-12-09T03:56:39.757087872Z READY image: v1.3.1, pg_dump (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5), rclone v1.60.1-DEV
+2026-12-09T03:56:39.757130392Z READY ok   BACKUP_PREFIX is nightly or pre-migration
+2026-12-09T03:56:39.757165052Z READY ok   BACKUP_DATABASE_URL is set
+2026-12-09T03:56:39.757264802Z READY ok   AGE_RECIPIENT is set
+2026-12-09T03:56:39.757266182Z READY ok   BACKUP_SIGNING_KEY is set
+2026-12-09T03:56:39.757266612Z READY ok   R2_ACCESS_KEY_ID is set
+2026-12-09T03:56:39.757315782Z READY ok   R2_SECRET_ACCESS_KEY is set
+2026-12-09T03:56:39.757316642Z READY ok   R2_ENDPOINT is set
+2026-12-09T03:56:39.757317492Z READY ok   HC_PING_URL is set
+2026-12-09T03:56:39.771193598Z READY ok   AGE_RECIPIENT is an age key this image can encrypt to
+2026-12-09T03:56:39.781260720Z READY ok   a signing public key is pinned in allowed_signers
+2026-12-09T03:56:39.795560366Z READY pinned key fingerprint: SHA256:OUUEy3DkdChvMUnO/Jq3L/Gtdn8caNK2wWKgAzewMRY
+2026-12-09T03:56:39.814802778Z READY ok   BACKUP_SIGNING_KEY is valid base64
+2026-12-09T03:56:39.843844062Z READY ok   BACKUP_SIGNING_KEY signs, and the signature verifies against the pinned key
+2026-12-09T03:56:39.954796750Z READY ok   BACKUP_DATABASE_URL is a valid libpq URL and the server is reachable
+2026-12-09T03:56:40.012742427Z READY ok   logs in as relay_backup
+2026-12-09T03:56:40.063306535Z READY ok   relay_backup can read the migration ledger
+2026-12-09T03:56:40.162312879Z READY ok   pg_dump (180007) is not older than the server's major version (180006)
+2026-12-09T03:56:40.699351089Z READY ok   R2 credentials and endpoint work (read-only listing of the bucket)
+2026-12-09T03:56:40.700109960Z READY ok   HC_PING_URL is a healthchecks.io ping URL (not pinged)
+2026-12-09T03:56:40.700254600Z READINESS: READY (18 checks ok). No backup was taken; nothing was written.
+
+## relay-backup-manual (pre-migration), deployment 155f40b9-b436-4e10-a9a1-357bfa66b095
+2026-12-09T03:58:50.300058755Z Booting VM for replica 1
+2026-12-09T03:58:58.538440515Z READY service=relay-backup-manual commit=f23277ea28b979de4583293edd47963d5a1428dc prefix=pre-migration
+2026-12-09T03:59:00.009621284Z READY image: v1.3.1, pg_dump (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5), rclone v1.60.1-DEV
+2026-12-09T03:59:00.009672134Z READY ok   BACKUP_PREFIX is nightly or pre-migration
+2026-12-09T03:59:00.009876734Z READY ok   BACKUP_DATABASE_URL is set
+2026-12-09T03:59:00.009938544Z READY ok   AGE_RECIPIENT is set
+2026-12-09T03:59:00.009998264Z READY ok   BACKUP_SIGNING_KEY is set
+2026-12-09T03:59:00.010039314Z READY ok   R2_ACCESS_KEY_ID is set
+2026-12-09T03:59:00.010039954Z READY ok   R2_SECRET_ACCESS_KEY is set
+2026-12-09T03:59:00.010075284Z READY ok   R2_ENDPOINT is set
+2026-12-09T03:59:00.010075534Z READY ok   HC_PING_URL is set
+2026-12-09T03:59:00.039940694Z READY ok   AGE_RECIPIENT is an age key this image can encrypt to
+2026-12-09T03:59:00.057692154Z READY ok   a signing public key is pinned in allowed_signers
+2026-12-09T03:59:00.119563464Z READY pinned key fingerprint: SHA256:OUUEy3DkdChvMUnO/Jq3L/Gtdn8caNK2wWKgAzewMRY
+2026-12-09T03:59:00.147785514Z READY ok   BACKUP_SIGNING_KEY is valid base64
+2026-12-09T03:59:00.169603304Z READY ok   BACKUP_SIGNING_KEY signs, and the signature verifies against the pinned key
+2026-12-09T03:59:00.279805784Z READY ok   BACKUP_DATABASE_URL is a valid libpq URL and the server is reachable
+2026-12-09T03:59:00.355721744Z READY ok   logs in as relay_backup
+2026-12-09T03:59:00.410420084Z READY ok   relay_backup can read the migration ledger
+2026-12-09T03:59:00.513023394Z READY ok   pg_dump (180007) is not older than the server's major version (180006)
+2026-12-09T03:59:01.267151114Z READY ok   R2 credentials and endpoint work (read-only listing of the bucket)
+2026-12-09T03:59:01.267550684Z READY ok   HC_PING_URL is a healthchecks.io ping URL (not pinged)
+2026-12-09T03:59:01.267711314Z READINESS: READY (18 checks ok). No backup was taken; nothing was written.
+2026-12-09T03:59:01.291495333Z Stopping VM for replica 1
