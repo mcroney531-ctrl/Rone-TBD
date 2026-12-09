@@ -1,0 +1,17 @@
+# Real-R2 verification of the signed-PUT upload path at ea8da8e (test/r2-verify.sh, byte-identical),
+# run once in the production nightly service with the job credential, deployment 0b199f1b-ada3-4524-a85c-a4a9aa7073ca.
+# Wrote only drill/R2VERIFY-* (unlocked, expiring) objects; attempted one create-only PUT onto the synthetic
+# nightly/LOCKTEST object (refused). Sanitized by construction; the run's own leak check passed. Exported from Railway's log API.
+2026-12-09T04:27:04.499455207Z Starting Container
+2026-12-09T04:27:10.075722170Z R2VERIFY start 20261209T042704Z commit=ea8da8e72a516b16eeb58a2caba1acadbcd8c930 curl 8.14.1
+2026-12-09T04:27:10.075725970Z R2VERIFY ok   create-only PUT of a new key: rc=0 HTTP 200
+2026-12-09T04:27:10.075729700Z R2VERIFY ok   read back (rclone) matches the sha256 sent
+2026-12-09T04:27:10.075734150Z R2VERIFY ok   create-only PUT of an existing key refused: rc=1 HTTP 412
+2026-12-09T04:27:10.075738250Z R2VERIFY ok   existing key still holds the original content
+2026-12-09T04:27:10.075741950Z R2VERIFY ok   create-only PUT onto an existing object in locked nightly/ refused: rc=1 HTTP 409
+2026-12-09T04:27:10.075745680Z R2VERIFY ok   status PUT writes and overwrites (HTTP 200, 200)
+2026-12-09T04:27:10.075749130Z R2VERIFY ok   cut-off request reports HTTP 000, which r2_put_new maps to uncertain (rc=2); nothing deleted
+2026-12-09T04:27:10.075752540Z R2VERIFY ok   key outside [A-Za-z0-9._/-] refused before any request
+2026-12-09T04:27:10.075756570Z R2VERIFY ok   first production backup unchanged
+2026-12-09T04:27:10.075760370Z R2VERIFY ok   leak check: no key id, secret, account host, signature or authorization in the output
+2026-12-09T04:27:10.075764560Z R2VERIFY RESULT: PASS
