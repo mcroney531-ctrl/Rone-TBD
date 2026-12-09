@@ -1,0 +1,3 @@
+# curl -q check (local): a hostile ~/.curlrc with trace-ascii="-" pollutes the -w output without -q; with -q it is ignored.
+without -q: "== Info: Uses proxy env variable no_proxy == ..." (trace text mixed into the captured output)
+with -q:    "000" (the status only; 000 is normal for a file:// URL)
