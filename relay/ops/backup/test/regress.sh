@@ -455,6 +455,35 @@ printf '%s\n' 'CREATE TABLE public.a$b$ (x integer);' 'SET search_path = public;
 ( source "$HERE/lib.sh"; PATH="$T/stub:$PATH" STUB_DUMP="$T/ident.sql" schema_text x | grep -q '^SET' ) \
   && flunk "schema: an identifier like a\$b\$ opened a body" || pass "schema: an identifier like a\$b\$ is not a dollar-quote delimiter"
 
+# ======================= R2 upload contract (signed PUT path, stubbed curl) =======================
+# The real-R2 behaviour is verified against R2 itself (see RUNBOOK); this pins the status mapping and
+# that credentials never reach curl's argument list.
+mkdir -p "$T/fakecurl"
+cat > "$T/fakecurl/curl" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_DIR/argv"; cat >> "$FAKE_DIR/stdin"
+printf '%s' "$FAKE_CODE"; [ "$FAKE_CODE" = 000 ] && exit 28; exit 0
+STUB
+chmod +x "$T/fakecurl/curl"
+contract() { # contract <http code>: prints r2_put_new's return code
+  FAKE_DIR="$T/fakecurl" FAKE_CODE="$1" PATH="$T/fakecurl:$PATH" R2_ROOT=r2:fs-relay-backups R2_ENDPOINT=https://acct.r2.invalid \
+    R2_ACCESS_KEY_ID=KEYIDsecretish R2_SECRET_ACCESS_KEY=SECRETvalue123 \
+    bash -c 'source "'"$HERE"'/lib.sh"; set +e; echo x > "'"$T"'/up"; r2_put_new "'"$T"'/up" nightly/x.tar.age; echo "$?:$R2_LAST_STATUS"'
+}
+rm -f "$T/fakecurl/argv" "$T/fakecurl/stdin"
+got="$(for c in 200 412 409 000 500 501; do contract $c; done | tr '\n' ' ')"
+[ "$got" = "0:200 1:412 1:409 2:000 2:500 2:501 " ] && pass "upload: 200 created, 412/409 refused as existing, no response or any other status reported as uncertain ($got)" \
+  || flunk "upload: status mapping ($got)"
+! grep -qE 'KEYIDsecretish|SECRETvalue123' "$T/fakecurl/argv" && grep -q 'If-None-Match: \*' "$T/fakecurl/argv" && grep -q 'user = "KEYIDsecretish:SECRETvalue123"' "$T/fakecurl/stdin" \
+  && pass "upload: credentials reach curl only through its config on stdin, never its arguments; create-only header sent" \
+  || flunk "upload: credential handling" "$(sed 's/^/error argv: /' "$T/fakecurl/argv" | head -2)"
+got="$(FAKE_DIR="$T/fakecurl" FAKE_CODE=200 PATH="$T/fakecurl:$PATH" R2_ROOT=r2:fs-relay-backups bash -c 'source "'"$HERE"'/lib.sh"; set +e; r2_put_new /dev/null "bad key"; echo "$?:$R2_LAST_STATUS"')"
+[ "$got" = "2:bad-key" ] && pass "upload: a key outside [A-Za-z0-9._/-] is refused before any request" || flunk "upload: bad key ($got)"
+# The local-directory seam used by the suites keeps the same contract.
+rm -rf "$T/seam"; mkdir -p "$T/seam"; echo a > "$T/sa"
+got="$(R2_ROOT="$T/seam" bash -c 'source "'"$HERE"'/lib.sh"; set +e; r2_put_new "'"$T"'/sa" nightly/k; a=$?; r2_put_new "'"$T"'/sa" nightly/k; echo "$a:$?"')"
+[ "$got" = "0:1" ] && pass "upload: the local-directory seam is create-only too" || flunk "upload: local seam ($got)"
+
 echo "TEST SUMMARY $okn ok, $badn failed"
 for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done
 for d in $(q "$A" "select datname from pg_database where datallowconn"); do psql "$(url "$d")" -XAtq -c 'drop owned by relay_backup' >/dev/null 2>&1; done

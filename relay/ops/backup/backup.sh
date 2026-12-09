@@ -136,7 +136,12 @@ case "$EXISTS" in
   1) ;;
   *) fail "could not list R2 to check for $KEY" ;;
 esac
-r2_put_new "$WORK/$NAME" "$KEY" || fail "upload of $KEY failed (an existing object, the bucket lock, or the network)"
+rc=0; r2_put_new "$WORK/$NAME" "$KEY" || rc=$?
+case "$rc" in
+  0) ;;
+  1) fail "upload of $KEY refused: an object already exists at that key (HTTP $R2_LAST_STATUS); nothing was overwritten" ;;
+  *) fail "upload outcome of $KEY is UNCERTAIN (HTTP $R2_LAST_STATUS): R2 may have stored it. Nothing was deleted or overwritten; check that object before trusting or discarding it" ;;
+esac
 r2_get "$KEY" "$WORK/readback.age" || fail "could not read back $KEY"
 [ "$(sha256sum "$WORK/readback.age" | cut -d' ' -f1)" = "$CIPHER_SHA" ] || fail "uploaded object $KEY does not match what was sent; investigate before trusting it"
 SIZE="$(stat -c %s "$WORK/$NAME")"

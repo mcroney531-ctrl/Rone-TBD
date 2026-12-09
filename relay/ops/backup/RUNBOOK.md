@@ -17,7 +17,7 @@ Rone's key is **post-quantum** (`age1pq1…`, ML-KEM-768 + X25519). Encrypting t
 |---|---|---|
 | `relay-backup` | Railway, `agent-relay-cockpit`, cron `17 8 * * *` UTC | `backup.sh` with `BACKUP_PREFIX=nightly` |
 | `relay-backup-manual` | Same project, no cron | `backup.sh` with `BACKUP_PREFIX=pre-migration`. Start it by redeploying. |
-| Backups | R2 `fs-relay-backups/nightly/` (35 days) and `pre-migration/` (180 days) | Bucket-locked for their whole retention: no delete, no overwrite, even with valid credentials. Uploads are also create-only (`If-None-Match: *`). |
+| Backups | R2 `fs-relay-backups/nightly/` (35 days) and `pre-migration/` (180 days) | Bucket-locked for their whole retention: no delete, no overwrite, even with valid credentials (verified with the job's own token on 2026-12-09: `409 ObjectLockedByBucketPolicy`). Uploads are also create-only: each is one signed PUT with `If-None-Match: *`, which R2 honours (`412` on an existing key). |
 | Status | R2 `status/latest-<prefix>.json` | Informational only. Not recovery evidence. |
 | Alerts | healthchecks.io check `fs-relay-backup` | Emails on an explicit failure (including configuration and start-up failures), or when no success arrives within 26 hours |
 | Signing key | Sealed `BACKUP_SIGNING_KEY` on both backup services; public half pinned in `allowed_signers` (in the repository and the image) | Signs every manifest; restore verifies before anything touches a database |
@@ -198,7 +198,14 @@ They re-grant to PUBLIC, as the owner, only what PUBLIC held before. Setup refus
 
 ## What can appear in logs
 
-The scripts never log the database password, the R2 keys, the healthchecks URL or any private key; healthchecks errors are reduced to curl's exit code. Database connection strings are passed on command lines inside the single-purpose job container, so a process listing *inside that container* could show them. Raw error text from `psql`, `pg_dump` or `rclone` can appear in failure messages; those tools don't print passwords.
+The scripts never log the database password, the R2 keys, the healthchecks URL or any private key; healthchecks errors are reduced to curl's exit code. Uploads log only the HTTP status: the R2 keys reach curl through its config on standard input (never its arguments), and curl's own output and error text, which could include the signed request or the account endpoint, are discarded. Database connection strings are passed on command lines inside the single-purpose job container, so a process listing *inside that container* could show them. Raw error text from `psql`, `pg_dump` or `rclone` (used for reads and listings) can appear in failure messages; those tools don't print passwords.
+
+**Upload outcomes.** A backup upload ends one of three ways, and the job never retries it:
+- `HTTP 200`: created; the job then reads the object back and compares its sha256 before calling it a success.
+- `412` or `409`: an object already exists at that key; the job fails and nothing is overwritten.
+- Anything else, including no response at all: **uncertain**. R2 may have stored the object even though no success arrived. The job fails with `upload outcome ... is UNCERTAIN`, and nothing is deleted or overwritten (the bucket lock would refuse anyway). Check whether that object exists and matches before trusting or ignoring it; the next run uses a new name.
+
+**Railway: redeploy is not deploy.** Redeploying a service re-runs its last deployment's **snapshot, configuration included**: a start-command or variable change made since is ignored. On 2026-12-09 that is how a redeploy meant to run a test command ran a real backup instead (harmless: it only added a backup). To run with changed configuration, make a fresh deployment (reconnect the source at the pinned commit, or deploy from the dashboard), and check the new deployment's reason is `deploy`, not `redeploy`. A scheduled (cron) service does not run on deploy; it runs on its schedule or with Run now.
 
 ## Maintenance
 

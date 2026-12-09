@@ -23,7 +23,10 @@ secure_dir() {
   printf '%s' "$d"
 }
 
-# ---------- R2, through rclone. Credentials come only from the environment (sealed variables). ----------
+# ---------- R2. Credentials come only from the environment (sealed variables). ----------
+# Reads and listings go through rclone. Writes do not: rclone 1.60 silently drops the If-None-Match
+# header on uploads, and every rclone upload to R2 ended with a 501 on a follow-up request (masked only
+# by rclone's retry). Writes are one SigV4-signed curl PUT each (see r2_signed_put).
 # no_check_bucket: the token is object-scoped and cannot create or inspect the bucket itself.
 export RCLONE_CONFIG_R2_TYPE="${RCLONE_CONFIG_R2_TYPE:-s3}"
 export RCLONE_CONFIG_R2_PROVIDER="${RCLONE_CONFIG_R2_PROVIDER:-Cloudflare}"
@@ -40,11 +43,43 @@ r2_exists() {
   listing="$(rclone lsf --files-only "$R2_ROOT/$(dirname "$1")/" 2>/dev/null)" || return 2
   grep -qxF "$(basename "$1")" <<<"$listing" || return 1
 }
-# Create-only upload: If-None-Match makes R2 refuse to replace an existing object (the bucket lock is
-# the primary guarantee for nightly/ and pre-migration/; this covers the race between check and write).
-r2_put_new() { rclone copyto --quiet --header-upload "If-None-Match: *" "$1" "$R2_ROOT/$2"; }
-r2_put()     { rclone copyto --quiet "$1" "$R2_ROOT/$2"; }
-r2_put_status() { timeout 60 rclone copyto --quiet "$1" "$R2_ROOT/$2"; }   # bounded: never holds up the success ping
+# One SigV4-signed PUT of FILE to KEY. Sets R2_LAST_STATUS to the HTTP status ("000" if no response
+# arrived). Credentials reach curl through its config on stdin, never its argument list; curl's own
+# output and error text are discarded, so neither the signed request nor the account endpoint can reach
+# a log. No retries: a retry could hide an ambiguous outcome.
+R2_LAST_STATUS=""
+r2_signed_put() { # r2_signed_put FILE KEY MAX_SECONDS [create-only]
+  local inm=() code
+  [[ "$2" =~ ^[A-Za-z0-9._/-]+$ ]] || { R2_LAST_STATUS="bad-key"; return 1; }
+  [ "${4:-}" = create-only ] && inm=(-H "If-None-Match: *")
+  code="$(printf 'user = "%s:%s"\n' "${R2_ACCESS_KEY_ID:-}" "${R2_SECRET_ACCESS_KEY:-}" \
+    | curl -K - -sS -o /dev/null -w '%{http_code}' --max-time "$3" --aws-sigv4 "aws:amz:auto:s3" \
+        -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "${inm[@]}" -X PUT -T "$1" \
+        "${R2_ENDPOINT%/}/$R2_BUCKET/$2" 2>/dev/null)" || true
+  R2_LAST_STATUS="${code:-000}"
+}
+# Create-only upload. Returns 0 created (HTTP 200); 1 refused because an object already exists (412 from
+# If-None-Match, or 409 from the bucket lock); 2 any other outcome, including no response. Outcome 2 is
+# AMBIGUOUS: R2 may have stored the object even though no success arrived. Nothing here deletes or
+# overwrites in that case; the caller fails visibly. (The bucket lock is the primary guarantee for
+# nightly/ and pre-migration/; If-None-Match also covers the race between the existence check and the write.)
+# When R2_ROOT is a local directory (the test suites), the same contract is implemented on the filesystem.
+r2_put_new() {
+  if [[ "$R2_ROOT" != r2:* ]]; then
+    [ ! -e "$R2_ROOT/$2" ] || { R2_LAST_STATUS=412; return 1; }
+    mkdir -p "$(dirname "$R2_ROOT/$2")" && cp "$1" "$R2_ROOT/$2" && { R2_LAST_STATUS=200; return 0; }
+    R2_LAST_STATUS=000; return 2
+  fi
+  r2_signed_put "$1" "$2" 600 create-only
+  case "$R2_LAST_STATUS" in 200) return 0 ;; 412|409) return 1 ;; *) return 2 ;; esac
+}
+# Status file: a plain signed PUT (status/ is not locked and is overwritten each run). Bounded, so it
+# never holds up the success ping. 0 on HTTP 200, 1 otherwise.
+r2_put_status() {
+  if [[ "$R2_ROOT" != r2:* ]]; then mkdir -p "$(dirname "$R2_ROOT/$2")" && cp "$1" "$R2_ROOT/$2"; return; fi
+  r2_signed_put "$1" "$2" 60
+  [ "$R2_LAST_STATUS" = 200 ]
+}
 r2_get()     { rclone copyto --quiet "$R2_ROOT/$1" "$2"; }
 r2_del()     { rclone deletefile --quiet "$R2_ROOT/$1" 2>/dev/null; }
 
