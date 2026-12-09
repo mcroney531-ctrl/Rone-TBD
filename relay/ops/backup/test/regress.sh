@@ -494,6 +494,16 @@ wins="$(grep -lx 0 "$T"/seam2/out/* | wc -l)"; winner="$(grep -lx 0 "$T"/seam2/o
 [ "$wins" = 1 ] && [ "$(cat "$T/seam2/nightly/race")" = "writer $winner" ] && [ "$(grep -lx 1 "$T"/seam2/out/* | wc -l)" = 19 ] \
   && pass "upload: 20 concurrent writers to one key in the seam: exactly one created it, 19 refused, content is the winner's" \
   || flunk "upload: seam race (wins=$wins)"
+# Seam failure classification: a missing source is uncertain (not "exists") and creates nothing; any
+# existing destination, including a symlink to a device, is "exists" and is not written through.
+rm -rf "$T/seam3"; mkdir -p "$T/seam3/nightly"; ln -s /dev/null "$T/seam3/nightly/dev"; echo old > "$T/seam3/nightly/reg"; echo new > "$T/seam3/src"
+got="$(R2_ROOT="$T/seam3" bash -c 'source "'"$HERE"'/lib.sh"; set +e
+  r2_put_new "'"$T"'/seam3/missing" nightly/m; echo -n "$?:$R2_LAST_STATUS "
+  r2_put_new "'"$T"'/seam3/src" nightly/dev; echo -n "$?:$R2_LAST_STATUS "
+  r2_put_new "'"$T"'/seam3/src" nightly/reg; echo "$?:$R2_LAST_STATUS"')"
+[ "$got" = "2:000 1:412 1:412" ] && [ ! -e "$T/seam3/nightly/m" ] && [ "$(cat "$T/seam3/nightly/reg")" = old ] && [ -L "$T/seam3/nightly/dev" ] \
+  && pass "upload: seam classifies a missing source as uncertain (nothing created) and any existing destination, symlink or file, as exists ($got)" \
+  || flunk "upload: seam failure classification ($got)"
 
 echo "TEST SUMMARY $okn ok, $badn failed"
 for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done

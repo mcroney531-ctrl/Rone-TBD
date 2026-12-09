@@ -1,0 +1,24 @@
+# Mock runs of test/r2-verify.sh (only its library and grep substituted) for Codex's three r2-verify scenarios.
+# A: status/timeout keys pre-exist -> not written, not deleted; only the run's own create-only key is deleted.
+# B: baseline read of the locked object fails -> no PUT on nightly/.
+# C: the leak scan errors (grep exits 2) with a dummy secret in the output -> output withheld, FAIL, exit 1.
+# Results:
+A: exit=1; both cases FAIL and skip; deletes: drill/R2VERIFY-<ts>.bin only; status/timeout writes: 0
+B: exit=1; 'the locked-prefix PUT was not attempted'; PUT attempts on nightly/: 0
+C: exit=1; 'leak check: ... the output is withheld'; RESULT: FAIL; dummy secret printed: 0
+
+## mock library
+set -Eeuo pipefail
+R2_LAST_STATUS=""
+STORE="$MOCK_DIR/store"; mkdir -p "$STORE"
+r2_exists() { case "$1" in drill/R2VERIFY-status-*|drill/R2VERIFY-timeout-*) [ "${PREEXIST:-0}" = 1 ] && return 0 ;; esac; [ -e "$STORE/$1" ] && return 0 || return 1; }
+r2_get() { [ "${BASEFAIL:-0}" = 1 ] && [[ "$1" == nightly/LOCKTEST* ]] && return 1; echo "leaky secret DUMMYSECRET123" >&2; [ -e "$STORE/$1" ] && cp "$STORE/$1" "$2"; }
+r2_put_new() { echo "PUT_NEW $2" >> "$MOCK_DIR/calls"; if [ -e "$STORE/$2" ]; then R2_LAST_STATUS=412; return 1; fi; mkdir -p "$(dirname "$STORE/$2")"; cp "$1" "$STORE/$2"; R2_LAST_STATUS=200; }
+r2_put_status() { echo "PUT_STATUS $2" >> "$MOCK_DIR/calls"; mkdir -p "$(dirname "$STORE/$2")"; cp "$1" "$STORE/$2"; R2_LAST_STATUS=200; }
+r2_signed_put() { echo "SIGNED $2" >> "$MOCK_DIR/calls"; R2_LAST_STATUS=000; }
+r2_del() { echo "DEL $1" >> "$MOCK_DIR/calls"; rm -f "$STORE/$1"; }
+
+## grep stub
+#!/bin/sh
+for a in "$@"; do [ "$a" = "-qF" ] && [ "${GREPFAIL:-0}" = 1 ] && exit 2; done
+exec /usr/bin/grep "$@"

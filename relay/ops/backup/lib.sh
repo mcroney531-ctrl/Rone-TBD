@@ -68,10 +68,19 @@ r2_signed_put() { # r2_signed_put FILE KEY MAX_SECONDS [create-only]
 # When R2_ROOT is a local directory (the test suites), the same contract is implemented on the filesystem.
 r2_put_new() {
   if [[ "$R2_ROOT" != r2:* ]]; then
-    # Exclusive create (O_EXCL via noclobber): concurrent writers cannot both succeed.
-    mkdir -p "$(dirname "$R2_ROOT/$2")" || { R2_LAST_STATUS=000; return 2; }
-    if ( set -C; cat "$1" > "$R2_ROOT/$2" ) 2>/dev/null; then R2_LAST_STATUS=200; return 0; fi
-    [ -e "$R2_ROOT/$2" ] && { R2_LAST_STATUS=412; return 1; }
+    local dest="$R2_ROOT/$2"
+    # The source must be a readable regular file; anything else is a local failure, not "exists".
+    [ -f "$1" ] && [ -r "$1" ] || { R2_LAST_STATUS=000; return 2; }
+    mkdir -p "$(dirname "$dest")" || { R2_LAST_STATUS=000; return 2; }
+    # Any existing destination, including a symlink or a device (which noclobber would not stop), exists.
+    if [ -e "$dest" ] || [ -L "$dest" ]; then R2_LAST_STATUS=412; return 1; fi
+    # Exclusive create first (O_EXCL via noclobber), so concurrent writers cannot both succeed ...
+    if ! ( set -C; : > "$dest" ) 2>/dev/null; then
+      if [ -e "$dest" ] || [ -L "$dest" ]; then R2_LAST_STATUS=412; return 1; fi
+      R2_LAST_STATUS=000; return 2
+    fi
+    # ... then the content. A failure here leaves a partial object: uncertain, like a lost response.
+    cat "$1" > "$dest" 2>/dev/null && { R2_LAST_STATUS=200; return 0; }
     R2_LAST_STATUS=000; return 2
   fi
   r2_signed_put "$1" "$2" 600 create-only

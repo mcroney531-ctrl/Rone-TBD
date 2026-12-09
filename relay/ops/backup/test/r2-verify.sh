@@ -9,6 +9,7 @@ OUT="$(mktemp)"; pass=0; fail=0; CREATED=()
 {
 ok() { echo "R2VERIFY ok   $1"; pass=$((pass+1)); }; bad() { echo "R2VERIFY FAIL $1"; fail=$((fail+1)); }
 sha() { sha256sum "$1" | cut -c1-64; }
+absent() { local r=0; r2_exists "$1" || r=$?; [ "$r" = 1 ]; }   # 1 = listed and not present (2 = listing failed)
 W="$(mktemp -d)"; TS="$(date -u +%Y%m%dT%H%M%SZ)"
 echo "R2VERIFY start $TS commit=${RAILWAY_GIT_COMMIT_SHA:-?} curl $(curl --version | head -1 | awk '{print $2}')"
 head -c 8192 /dev/urandom > "$W/a"; head -c 8192 /dev/urandom > "$W/b"; A="$(sha "$W/a")"
@@ -27,29 +28,34 @@ r2_get "$K" "$W/r2" 2>/dev/null && [ "$(sha "$W/r2")" = "$A" ] && ok "existing k
 # 3. locked prefix: create-only onto the existing synthetic object is refused
 L="nightly/LOCKTEST-not-a-backup-20261209T041401Z.bin"
 ex=0; r2_exists "$L" || ex=$?
-if [ "$ex" = 0 ]; then
-  r2_get "$L" "$W/l0" 2>/dev/null; L0="$(sha "$W/l0" 2>/dev/null)"
+L0=""; [ "$ex" = 0 ] && r2_get "$L" "$W/l0" 2>/dev/null && L0="$(sha "$W/l0")"
+if [ "$ex" = 0 ] && [ -n "$L0" ]; then
   rc=0; r2_put_new "$W/b" "$L" || rc=$?
   r2_get "$L" "$W/l1" 2>/dev/null
   [ "$rc" = 1 ] && [ -n "$L0" ] && [ "$(sha "$W/l1" 2>/dev/null)" = "$L0" ] \
     && ok "create-only PUT onto the existing synthetic object in locked nightly/ refused: rc=1 HTTP $R2_LAST_STATUS, content unchanged" \
     || bad "locked prefix: rc=$rc HTTP $R2_LAST_STATUS"
 else
-  bad "the synthetic object $L is not present (listing result $ex), so the locked-prefix case could not run"
+  bad "the synthetic object $L could not be listed and read (listing result $ex), so the locked-prefix PUT was not attempted"
 fi
 
 # 4. status file: plain signed PUT, overwritable
 S="drill/R2VERIFY-status-$TS.json"
 echo '{"n":1}' > "$W/s1"; echo '{"n":2}' > "$W/s2"
-r2_put_status "$W/s1" "$S" && s1=$R2_LAST_STATUS && CREATED+=("$S") && r2_put_status "$W/s2" "$S" && s2=$R2_LAST_STATUS \
-  && r2_get "$S" "$W/s3" 2>/dev/null && [ "$(cat "$W/s3")" = '{"n":2}' ] \
-  && ok "status PUT writes and overwrites (HTTP $s1, $s2)" || bad "status PUT (HTTP ${s1:-?}, ${s2:-?}, last $R2_LAST_STATUS)"
+if absent "$S"; then
+  r2_put_status "$W/s1" "$S" && s1=$R2_LAST_STATUS && CREATED+=("$S") && r2_put_status "$W/s2" "$S" && s2=$R2_LAST_STATUS \
+    && r2_get "$S" "$W/s3" 2>/dev/null && [ "$(cat "$W/s3")" = '{"n":2}' ] \
+    && ok "status PUT writes and overwrites (HTTP $s1, $s2)" || bad "status PUT (HTTP ${s1:-?}, ${s2:-?}, last $R2_LAST_STATUS)"
+else bad "status key $S was not confirmed absent beforehand; not written, not deleted"; fi
 
 # 5. no response: a request cut off by a tiny timeout is reported as uncertain, not as success or refusal
-rc=0; ( R2_LAST_STATUS=""; r2_signed_put "$W/a" "drill/R2VERIFY-timeout-$TS.bin" 0.001 create-only; echo "$R2_LAST_STATUS" > "$W/t" )
-# A cut-off request may or may not have stored the object; if it did, remove it (it is our own, unlocked).
-r2_exists "drill/R2VERIFY-timeout-$TS.bin" && CREATED+=("drill/R2VERIFY-timeout-$TS.bin")
-t="$(cat "$W/t")"; case "$t" in 200|412|409) bad "cut-off request reported $t" ;; *) ok "cut-off request reports HTTP $t, which r2_put_new maps to uncertain (rc=2); nothing deleted" ;; esac
+TK="drill/R2VERIFY-timeout-$TS.bin"
+if absent "$TK"; then
+  ( R2_LAST_STATUS=""; r2_signed_put "$W/a" "$TK" 0.001 create-only; echo "$R2_LAST_STATUS" > "$W/t" )
+  # A cut-off request may or may not have stored the object; only because it was absent before is it ours to remove.
+  ex2=0; r2_exists "$TK" || ex2=$?; [ "$ex2" = 0 ] && CREATED+=("$TK")
+else echo "skip" > "$W/t"; bad "timeout key $TK was not confirmed absent beforehand; not attempted"; fi
+t="$(cat "$W/t")"; [ "$t" = skip ] || case "$t" in 200|412|409) bad "cut-off request reported $t" ;; *) ok "cut-off request reports HTTP $t, which r2_put_new maps to uncertain (rc=2); nothing deleted" ;; esac
 
 # 6. bad key refused before any request
 rc=0; r2_put_new "$W/a" "drill/has space" || rc=$?
@@ -67,7 +73,9 @@ rm -rf "$W"
 host="$(sed -E 's#^https?://##; s#/.*##' <<<"$R2_ENDPOINT")"
 leaks=0
 for needle in "$R2_ACCESS_KEY_ID" "$R2_SECRET_ACCESS_KEY" "$host" "Signature=" "Credential=" "Authorization"; do
-  [ -n "$needle" ] && grep -qF -- "$needle" "$OUT" && leaks=$((leaks+1))
+  [ -n "$needle" ] || continue
+  r=0; grep -qF -- "$needle" "$OUT" || r=$?
+  [ "$r" = 1 ] || leaks=$((leaks+1))   # 0 = found, 2 = the scan itself failed: both withhold the output
 done
 if [ "$leaks" = 0 ]; then cat "$OUT"; echo "R2VERIFY ok   leak check: no key id, secret, account host, signature or authorization in the output"
 else echo "R2VERIFY FAIL leak check: $leaks forbidden string(s) in the output; the output is withheld"; fail=1; fi
