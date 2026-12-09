@@ -1,0 +1,32 @@
+# Step 1, Phase B: setup-role.sh on production (Railway agent-relay-cockpit, production environment, database railway).
+# Temporary service relay-backup-setup, built from claude/relay-backup @ 1e6abfea83f1c906a48f74fea76647a3864b1d5f, deployment 64581bd8-a07a-4835-9ad6-b097460e9862.
+# Sanitized: setup never prints connection strings or passwords; none appear below. Exported from Railway's log API in two reads, merged and de-duplicated.
+# KEEP: the six REVERSAL lines are printed only on this first run. To undo the hardening, run them as the owner in the relay database (RUNBOOK: Reversing the two PUBLIC revocations).
+2026-12-09T03:24:51.482485941Z Booting VM for replica 1
+2026-12-09T03:24:58.276780317Z BACKUP 03:24:58 BEFORE login roles: postgres (superuser)
+2026-12-09T03:24:58.346698721Z BACKUP 03:24:58 BEFORE sessions on this database: none
+2026-12-09T03:24:58.404794185Z BACKUP 03:24:58 BEFORE large objects in this database: 0
+2026-12-09T03:24:58.579395300Z BACKUP 03:24:58 BEFORE database postgres acl=default {=Tc/postgres,postgres=CTc/postgres}
+2026-12-09T03:24:58.582410362Z BACKUP 03:24:58 BEFORE database template0 acl={=c/postgres,postgres=CTc/postgres}
+2026-12-09T03:24:58.586320425Z BACKUP 03:24:58 BEFORE database template1 acl={=c/postgres,postgres=CTc/postgres}
+2026-12-09T03:24:58.590422888Z BACKUP 03:24:58 BEFORE function lo_create(oid) acl=default {=X/postgres,postgres=X/postgres}
+2026-12-09T03:24:58.592770060Z BACKUP 03:24:58 BEFORE function lo_creat(integer) acl=default {=X/postgres,postgres=X/postgres}
+2026-12-09T03:24:58.596985882Z BACKUP 03:24:58 BEFORE function lo_from_bytea(oid,bytea) acl=default {=X/postgres,postgres=X/postgres}
+2026-12-09T03:24:58.601757537Z BACKUP 03:24:58 REVERSAL grant connect on database postgres to public;
+2026-12-09T03:24:58.603845218Z BACKUP 03:24:58 REVERSAL grant connect on database template0 to public;
+2026-12-09T03:24:58.605946200Z BACKUP 03:24:58 REVERSAL grant connect on database template1 to public;
+2026-12-09T03:24:58.610766644Z BACKUP 03:24:58 REVERSAL grant execute on function lo_create(oid) to public;
+2026-12-09T03:24:58.614048656Z BACKUP 03:24:58 REVERSAL grant execute on function lo_creat(integer) to public;
+2026-12-09T03:24:58.616310008Z BACKUP 03:24:58 REVERSAL grant execute on function lo_from_bytea(oid,bytea) to public;
+2026-12-09T03:24:58.683817190Z BACKUP 03:24:58 role relay_backup created or updated in database railway (one transaction)
+2026-12-09T03:24:58.849360047Z BACKUP 03:24:58 ok   no superuser, createrole, createdb, replication or bypassrls
+2026-12-09T03:24:58.933294792Z BACKUP 03:24:58 ok   member of no other role (including predefined roles such as pg_read_all_data, pg_write_all_data)
+2026-12-09T03:24:59.419636146Z BACKUP 03:24:59 ok   database railway: privilege audit clean (relay database: reads everything in public, writes nothing)
+2026-12-09T03:24:59.823252496Z BACKUP 03:24:59 ok   live attempts as relay_backup (read-only setting off): tried=49 allowed=0 on every table in public, plus create table/schema, large objects, password hashes
+2026-12-09T03:24:59.970035379Z BACKUP 03:24:59 ok   database template0: template with connections disabled; refused
+2026-12-09T03:25:00.074395609Z BACKUP 03:25:00 ok   database postgres: connection refused by privilege
+2026-12-09T03:25:00.167438451Z BACKUP 03:25:00 ok   database template1: connection refused by privilege
+2026-12-09T03:25:00.172849005Z BACKUP 03:25:00 role check: 7 ok, 0 failed
+2026-12-09T03:25:00.281856709Z BACKUP 03:25:00 verified: the real password is now installed; until this moment only setup's verifier could log in
+2026-12-09T03:25:00.285004671Z BACKUP 03:25:00 SETUP RESULT: VERIFIED
+2026-12-09T03:25:00.311866480Z Stopping VM for replica 1

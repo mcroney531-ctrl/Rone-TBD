@@ -1,0 +1,26 @@
+# Step 1, Phase A: read-only pre-audit of production (Railway agent-relay-cockpit, production environment).
+# Temporary service relay-backup-preaudit (postgres:18 pinned by digest), deployment ca81e6f6-50cb-4cd0-bd70-6620a4ccec26.
+# Session forced read-only (PGOPTIONS default_transaction_read_only=on); every statement a SELECT; no password hashes read.
+# Sanitized: contains no connection strings, passwords or client addresses. Exported from Railway's log API.
+2026-12-05T20:29:01.843344442Z Booting VM for replica 1
+2026-12-05T20:29:05.484753844Z PREAUDIT read_only=on transaction_read_only=on
+2026-12-05T20:29:05.485357385Z PREAUDIT server 18.6 (Debian 18.6-1.pgdg13+2)
+2026-12-05T20:29:05.493179611Z PREAUDIT connected as postgres superuser=true database=railway
+2026-12-05T20:29:05.494048471Z PREAUDIT login role: postgres (superuser)
+2026-12-05T20:29:05.495087032Z PREAUDIT non-superuser login roles other than relay_backup: 0
+2026-12-05T20:29:05.496401323Z PREAUDIT relay_backup exists: false
+2026-12-05T20:29:05.500058786Z PREAUDIT non-superuser sessions on this database: 0
+2026-12-05T20:29:05.502558588Z PREAUDIT database postgres owner=postgres template=false allowconn=true acl=default {=Tc/postgres,postgres=CTc/postgres}
+2026-12-05T20:29:05.502582068Z PREAUDIT database railway owner=postgres template=false allowconn=true acl=default {=Tc/postgres,postgres=CTc/postgres}
+2026-12-05T20:29:05.502632958Z PREAUDIT database template0 owner=postgres template=true allowconn=false acl={=c/postgres,postgres=CTc/postgres}
+2026-12-05T20:29:05.502676308Z PREAUDIT database template1 owner=postgres template=true allowconn=true acl={=c/postgres,postgres=CTc/postgres}
+2026-12-05T20:29:05.503523679Z PREAUDIT PUBLIC grants by a non-owner on other databases: 0
+2026-12-05T20:29:05.508950093Z PREAUDIT function lo_creat(integer) owner=postgres acl=default {=X/postgres,postgres=X/postgres}
+2026-12-05T20:29:05.508973813Z PREAUDIT function lo_create(oid) owner=postgres acl=default {=X/postgres,postgres=X/postgres}
+2026-12-05T20:29:05.508974513Z PREAUDIT function lo_from_bytea(oid,bytea) owner=postgres acl=default {=X/postgres,postgres=X/postgres}
+2026-12-05T20:29:05.510069254Z PREAUDIT PUBLIC grants by a non-owner on large-object creators: 0
+2026-12-05T20:29:05.512241465Z PREAUDIT large objects: 0
+2026-12-05T20:29:05.512902166Z PREAUDIT schema public owner=pg_database_owner acl={pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+2026-12-05T20:29:05.515631428Z PREAUDIT public tables by owner: postgres=11
+2026-12-05T20:29:05.517332869Z PREAUDIT schema_migrations: 001_init.sql 002_repo_context.sql 003_thread_decision_ref.sql 004_structured_decision_ref.sql 005_handoff_supersedes.sql
+2026-12-05T20:29:05.517859040Z PREAUDIT END
