@@ -1,3 +1,4 @@
 # The backup job's signing PUBLIC key. Restore accepts only archives whose manifest this key signed.
 # Format: fs-relay-backup namespaces="fs-relay-backup" ssh-ed25519 AAAA... comment
 # Until a key is pinned here, backup.sh and restore.sh refuse to run.
+fs-relay-backup namespaces="fs-relay-backup" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP5kvfMVs4pCvoF/igKKlM3V+3nFmVTQdg4P28vlY2Cf fs-relay-backup
