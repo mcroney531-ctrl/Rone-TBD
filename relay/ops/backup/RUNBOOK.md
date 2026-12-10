@@ -33,9 +33,13 @@ Rone's key is **post-quantum** (`age1pq1…`, ML-KEM-768 + X25519). Encrypting t
 ## Before every consequential migration or deploy
 
 1. Drain traffic.
-2. Redeploy `relay-backup-manual`.
-3. Wait for its log to show `DONE pre-migration/...`, and for healthchecks.io to show success.
-4. Only then migrate.
+2. Run `relay-backup-manual` (a fresh deploy of the pinned commit; see "Railway: redeploy is not deploy").
+3. Check the commit that actually deployed, from the build and the log, not just the configured source pin. It must be the verified one, `9f5704b` or later.
+4. Wait for its log to show `DONE pre-migration/...`, and for healthchecks.io to show success on `fs-relay-backup-manual`.
+5. Only then migrate.
+6. **Pause `fs-relay-backup-manual` again** in healthchecks.io. The manual check has no pure on-demand mode: its period and grace are 365 days, it is kept paused between uses, and a ping resumes it. Left unpaused, it would eventually report a missed run.
+
+Deploy plans list this as a required step. Manual runs ping only `fs-relay-backup-manual`, never the nightly check, so they cannot hide a missed nightly backup.
 
 Deploy plans list this as a required step.
 

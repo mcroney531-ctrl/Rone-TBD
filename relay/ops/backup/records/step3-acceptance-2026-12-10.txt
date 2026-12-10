@@ -27,11 +27,28 @@
 2026-12-10T03:43:17Z BACKUP 03:43:17 uploaded nightly/2026-12-10T03-43-09Z_6d8558e4.tar.age: 349899 bytes, sha256=d9e64b4a96ad102591412786424aa1fb6a4c5f6db9a579d6bae465b52e4796d7, read back and matched
 2026-12-10T03:43:18Z BACKUP 03:43:18 DONE nightly/2026-12-10T03-43-09Z_6d8558e4.tar.age in 9s
 
-## Acceptance run 3: the scheduled 08:17 UTC execution on 2026-12-10 (pending; appended when observed)
+## Acceptance run 3: the scheduled execution on 2026-12-10 (cron 17 8 * * * UTC; nothing was triggered by hand)
+# Railway started the scheduled run at 08:20:17 UTC, about 3 minutes after the cron time (scheduler latency;
+# well inside the nightly check's grace).
+2026-12-10T08:20:22Z Starting Container
+2026-12-10T08:20:18Z BACKUP 08:20:18 start nightly/2026-12-10T08-20-17Z_6d8558e4.tar.age
+2026-12-10T08:20:19Z BACKUP 08:20:19 dumped: 327694 bytes, tables=11, rows=640, migrations=5
+2026-12-10T08:20:22Z BACKUP 08:20:22 verified: restore matches the snapshot (counts, ledger, schema), sequence invariant holds at source and restore
+2026-12-10T08:20:24Z BACKUP 08:20:24 uploaded nightly/2026-12-10T08-20-17Z_6d8558e4.tar.age: 349899 bytes, sha256=ae4b366bdd1f9965a63db792af8e46b31faceac438f1fe6e30606aff65d7e515, read back and matched
+2026-12-10T08:20:25Z BACKUP 08:20:25 DONE nightly/2026-12-10T08-20-17Z_6d8558e4.tar.age in 8s
+
+## Alert delivery (confirmed by Rone from the inbox, 2026-12-09 ET)
+# 10:26 PM ET (03:26 UTC)  Healthchecks.io  "DOWN | fs-relay-backup" (received a failure ping)
+# 10:26 PM ET (03:26 UTC)  Railway          "Deployment crashed for relay-backup in agent-relay-cockpit" (second, independent channel)
+# 10:37 PM ET (03:37 UTC)  Healthchecks.io  "UP | fs-relay-backup", downtime 10 min 33 s (acceptance run 1)
 
 ## Manual service relay-backup-manual
 # No cron schedule; only deployment is the step-2 readiness check (155f40b9, 2026-12-09T03:58Z, f23277e).
-# It has not run a backup. Its separate healthchecks check is pending (Rone), so it stays inactive.
+# It has not run a backup. Its separate check fs-relay-backup-manual now exists (period and grace 365 days,
+# kept paused); its sealed HC_PING_URL was replaced and a readiness run passed 18/18 (2026-12-10T03:59Z, no ping).
+# That dashboard deploy built the branch head ec64539 although the source pin still reads f23277e (drift).
+# Condition before its first execution: pin 9f5704b with a fresh deploy and confirm the DEPLOYED commit
+# (build and log commit= line), not just the configured pin.
 
 ## Preserved production backups (none deleted or overwritten; nightly/ is bucket-locked)
 # nightly/2026-12-09T04-03-04Z_ca0ebed8.tar.age  (first; sha256 3d439b5d..., checked unchanged by every R2 verify run)
@@ -39,3 +56,7 @@
 # nightly/2026-12-09T08-17-07Z_eb0de8ce.tar.age  (first scheduled run, pre-fix)
 # nightly/2026-12-10T03-37-14Z_6d8558e4.tar.age  (acceptance 1)
 # nightly/2026-12-10T03-43-09Z_6d8558e4.tar.age  (acceptance 2)
+# nightly/2026-12-10T08-20-17Z_6d8558e4.tar.age  (acceptance 3, scheduled)
+
+## Throwaway projects
+# backup-drill-r5 and backup-image-check (synthetic data only) deleted by Rone, 2026-12-09 ET.
