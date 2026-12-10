@@ -1,0 +1,41 @@
+# Step 3 acceptance, nightly service relay-backup (production), corrected upload path at 9f5704b
+# (verified by Codex). Exported from Railway's log API; no secrets in these lines.
+
+## Deployment
+# Fresh deploys (source reconnected at the pinned commit, reason "deploy"), not redeploys.
+# Config after restore: source 9f5704b88141c8e4e8783983a45e1e6a1285adae, start "bash /opt/backup/backup.sh",
+# cron "17 8 * * *" UTC, restart NEVER, BACKUP_PREFIX=nightly.
+
+## Failure notification (deployment edb688f1, BACKUP_PREFIX temporarily "failure-demo")
+2026-12-10T03:26:49Z Starting Container
+2026-12-10T03:26:50Z BACKUP 03:26:48 refused: BACKUP_PREFIX must be nightly or pre-migration
+# Refused before any database or R2 access; hc fail sent (no "healthchecks ping did not go through" warning).
+# Healthchecks.io state change to DOWN and the alert: to be confirmed by Rone from the check's event log.
+
+## Recovery and acceptance run 1 (deployment 6d8558e4, BACKUP_PREFIX=nightly, triggered with Run now)
+2026-12-10T03:37:15Z BACKUP 03:37:15 start nightly/2026-12-10T03-37-14Z_6d8558e4.tar.age
+2026-12-10T03:37:16Z BACKUP 03:37:16 dumped: 327694 bytes, tables=11, rows=640, migrations=5
+2026-12-10T03:37:20Z BACKUP 03:37:20 verified: restore matches the snapshot (counts, ledger, schema), sequence invariant holds at source and restore
+2026-12-10T03:37:22Z BACKUP 03:37:22 uploaded nightly/2026-12-10T03-37-14Z_6d8558e4.tar.age: 349899 bytes, sha256=a2f21d0ba544e584ca5b8bc0ccf673f229bfb4eba0864391885d49fea53b17ae, read back and matched
+2026-12-10T03:37:23Z BACKUP 03:37:23 DONE nightly/2026-12-10T03-37-14Z_6d8558e4.tar.age in 9s
+# No rclone upload errors, no 501, no retries (signed-curl create-only PUT).
+
+## Acceptance run 2 (same deployment, triggered with Run now)
+2026-12-10T03:43:09Z BACKUP 03:43:09 start nightly/2026-12-10T03-43-09Z_6d8558e4.tar.age
+2026-12-10T03:43:11Z BACKUP 03:43:11 dumped: 327694 bytes, tables=11, rows=640, migrations=5
+2026-12-10T03:43:15Z BACKUP 03:43:15 verified: restore matches the snapshot (counts, ledger, schema), sequence invariant holds at source and restore
+2026-12-10T03:43:17Z BACKUP 03:43:17 uploaded nightly/2026-12-10T03-43-09Z_6d8558e4.tar.age: 349899 bytes, sha256=d9e64b4a96ad102591412786424aa1fb6a4c5f6db9a579d6bae465b52e4796d7, read back and matched
+2026-12-10T03:43:18Z BACKUP 03:43:18 DONE nightly/2026-12-10T03-43-09Z_6d8558e4.tar.age in 9s
+
+## Acceptance run 3: the scheduled 08:17 UTC execution on 2026-12-10 (pending; appended when observed)
+
+## Manual service relay-backup-manual
+# No cron schedule; only deployment is the step-2 readiness check (155f40b9, 2026-12-09T03:58Z, f23277e).
+# It has not run a backup. Its separate healthchecks check is pending (Rone), so it stays inactive.
+
+## Preserved production backups (none deleted or overwritten; nightly/ is bucket-locked)
+# nightly/2026-12-09T04-03-04Z_ca0ebed8.tar.age  (first; sha256 3d439b5d..., checked unchanged by every R2 verify run)
+# nightly/2026-12-09T04-13-17Z_700f6dd3.tar.age  (unintended, redeploy)
+# nightly/2026-12-09T08-17-07Z_eb0de8ce.tar.age  (first scheduled run, pre-fix)
+# nightly/2026-12-10T03-37-14Z_6d8558e4.tar.age  (acceptance 1)
+# nightly/2026-12-10T03-43-09Z_6d8558e4.tar.age  (acceptance 2)
