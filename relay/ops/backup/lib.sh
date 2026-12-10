@@ -74,15 +74,13 @@ r2_put_new() {
     mkdir -p "$(dirname "$dest")" || { R2_LAST_STATUS=000; return 2; }
     # Any existing destination, including a symlink or a device, exists.
     if [ -e "$dest" ] || [ -L "$dest" ]; then R2_LAST_STATUS=412; return 1; fi
-    # Write the content to a private staging file, then publish it with link(2) (ln -T). link never opens
-    # or follows the destination and fails if any name is already there, so concurrent writers cannot both
-    # succeed and nothing is ever written through a symlink or device swapped in at the destination.
-    local stage; mkdir -p "$R2_ROOT/.staging" && stage="$(mktemp "$R2_ROOT/.staging/put.XXXXXXXX")" \
-      || { R2_LAST_STATUS=000; return 2; }
-    if ! cat "$1" > "$stage" 2>/dev/null; then rm -f "$stage"; R2_LAST_STATUS=000; return 2; fi
-    if ln -T "$stage" "$dest" 2>/dev/null; then rm -f "$stage"; R2_LAST_STATUS=200; return 0; fi
-    rm -f "$stage"
-    if [ -e "$dest" ] || [ -L "$dest" ]; then R2_LAST_STATUS=412; return 1; fi
+    # One open, one descriptor: dd conv=excl opens the destination with O_CREAT|O_EXCL and writes the content
+    # through that same descriptor. O_EXCL fails if any name is there, a symlink included (it is never
+    # followed), so concurrent writers cannot both succeed and no path is reopened for the write.
+    # A refused open is "exists"; any other failure (a partial write included) is uncertain.
+    local err
+    if err="$(LC_ALL=C dd if="$1" of="$dest" conv=excl status=none 2>&1)"; then R2_LAST_STATUS=200; return 0; fi
+    case "$err" in *"failed to open "*": File exists"*) R2_LAST_STATUS=412; return 1 ;; esac
     R2_LAST_STATUS=000; return 2
   fi
   r2_signed_put "$1" "$2" 600 create-only
