@@ -515,6 +515,16 @@ got="$(R2_ROOT="$T/seam4" bash -c 'source "'"$HERE"'/lib.sh"; set +e
   && pass "upload: a symlink swapped in at the seam destination before the write is not written through ($got, target unchanged, no staging path)" \
   || flunk "upload: seam symlink swap ($got, victim: $(cat "$T/seam4/victim"))"
 
+# Error text in the path is not the error: a seam directory whose name contains ": File exists", with an open
+# that fails for another reason (a file name too long, which fails as root too) and no destination, is uncertain.
+rm -rf "$T/seam5"; mkdir -p "$T/seam5/a: File exists/nightly"; echo new > "$T/seam5/src"
+long="$(printf 'x%.0s' $(seq 1 300))"
+got="$(R2_ROOT="$T/seam5/a: File exists" bash -c 'source "'"$HERE"'/lib.sh"; set +e
+  r2_put_new "'"$T"'/seam5/src" "nightly/'"$long"'"; echo "$?:$R2_LAST_STATUS"')"
+[ "$got" = "2:000" ] && [ -z "$(ls -A "$T/seam5/a: File exists/nightly")" ] \
+  && pass "upload: seam does not read \"File exists\" from the path; another open failure with no destination is uncertain ($got)" \
+  || flunk "upload: seam error matching ($got)"
+
 echo "TEST SUMMARY $okn ok, $badn failed"
 for d in rg_relay rg_other rg_target; do q "$A" "drop database if exists $d with (force)" >/dev/null; done
 for d in $(q "$A" "select datname from pg_database where datallowconn"); do psql "$(url "$d")" -XAtq -c 'drop owned by relay_backup' >/dev/null 2>&1; done

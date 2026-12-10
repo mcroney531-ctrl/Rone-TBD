@@ -77,10 +77,12 @@ r2_put_new() {
     # One open, one descriptor: dd conv=excl opens the destination with O_CREAT|O_EXCL and writes the content
     # through that same descriptor. O_EXCL fails if any name is there, a symlink included (it is never
     # followed), so concurrent writers cannot both succeed and no path is reopened for the write.
-    # A refused open is "exists"; any other failure (a partial write included) is uncertain.
+    # "exists" (412) only when dd's error ENDS with the EEXIST text (the path is quoted earlier in the line
+    # and may contain anything) AND a name is now at the destination. Any other failure, a partial write
+    # included, is uncertain.
     local err
     if err="$(LC_ALL=C dd if="$1" of="$dest" conv=excl status=none 2>&1)"; then R2_LAST_STATUS=200; return 0; fi
-    case "$err" in *"failed to open "*": File exists"*) R2_LAST_STATUS=412; return 1 ;; esac
+    if [[ "$err" == *": File exists" ]] && { [ -e "$dest" ] || [ -L "$dest" ]; }; then R2_LAST_STATUS=412; return 1; fi
     R2_LAST_STATUS=000; return 2
   fi
   r2_signed_put "$1" "$2" 600 create-only

@@ -1,0 +1,4 @@
+# Codex's case on 7fd75df: seam directory named "a: File exists", made unwritable (chmod 555), run as a
+# non-root user, no destination present. dd fails with Permission denied.
+old (7fd75df) lib.sh: 1:412   (misread "File exists" from the quoted path)
+new lib.sh:           2:000   (uncertain; the error does not end with ": File exists" and no destination exists)
