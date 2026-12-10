@@ -1,0 +1,20 @@
+# Real-R2 verification at f2d985d (test/r2-verify.sh at that commit), run once in the production nightly
+# service with the job credential, deployment 0adea10f-f730-4e00-b6b9-c55ba894c23b. The script scans all
+# output for secrets before printing it. Exported from Railway's log API.
+# Note: the sha256sum line is stderr from case 5. The cut-off request stored nothing; rclone copyto of a
+# missing object exits 0 without creating the local file, so the payload check computes an empty hash,
+# which does not match, and the key is not recorded for cleanup (the intended outcome).
+2026-12-09T23:50:02.155947267Z Starting Container
+2026-12-09T23:50:10.807782129Z R2VERIFY start 20261209T235001Z-36fc0702f65518724315a03144824d9e commit=f2d985dbc020862fc2d5f891b5a6bdc592f7d9b5 curl 8.14.1
+2026-12-09T23:50:10.807788008Z R2VERIFY ok   create-only PUT of a new key: rc=0 HTTP 200
+2026-12-09T23:50:10.807795778Z R2VERIFY ok   read back (rclone) matches the sha256 sent
+2026-12-09T23:50:10.807801268Z R2VERIFY ok   create-only PUT of an existing key refused: rc=1 HTTP 412
+2026-12-09T23:50:10.807807348Z R2VERIFY ok   existing key still holds the original content
+2026-12-09T23:50:10.807812368Z R2VERIFY ok   create-only PUT onto the existing synthetic object in locked nightly/ refused: rc=1 HTTP 409, content unchanged
+2026-12-09T23:50:10.807818408Z R2VERIFY ok   status PUT writes and overwrites (HTTP 200, 200)
+2026-12-09T23:50:10.807823678Z sha256sum: /tmp/tmp.I1co50Zvwy/t2: No such file or directory
+2026-12-09T23:50:10.807829318Z R2VERIFY ok   cut-off request reports HTTP 000, which r2_put_new maps to uncertain (rc=2); nothing deleted
+2026-12-09T23:50:10.807834038Z R2VERIFY ok   key outside [A-Za-z0-9._/-] refused before any request
+2026-12-09T23:50:10.807851467Z R2VERIFY ok   first production backup unchanged
+2026-12-09T23:50:10.807856207Z R2VERIFY ok   leak check: no key id, secret, account host, signature or authorization in the output
+2026-12-09T23:50:10.807861227Z R2VERIFY RESULT: PASS

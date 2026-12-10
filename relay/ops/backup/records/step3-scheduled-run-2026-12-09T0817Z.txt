@@ -1,0 +1,12 @@
+# First observed scheduled execution of the nightly service (cron 17 8 * * * UTC), deployment eb0de8ce
+# at f23277e (rclone upload path, before the fix). It does NOT count toward the three acceptance runs.
+# Shows the schedule firing on time and the known rclone behaviour: If-None-Match dropped, 501 on the
+# first attempt, retry succeeds, read-back sha256 matches. Exported from Railway's log API.
+2026-12-09T08:17:08Z BACKUP 08:17:07 start nightly/2026-12-09T08-17-07Z_eb0de8ce.tar.age
+2026-12-09T08:17:08Z BACKUP 08:17:08 dumped: 327694 bytes, tables=11, rows=640, migrations=5
+2026-12-09T08:17:12Z BACKUP 08:17:11 verified: restore matches the snapshot (counts, ledger, schema), sequence invariant holds at source and restore
+2026-12-09T08:17:13Z rclone ERROR : Don't know how to set key "If-None-Match" on upload
+2026-12-09T08:17:13Z rclone ERROR : Failed to copy: NotImplemented: Not Implemented (status code: 501); Attempt 1/3 failed; Attempt 2/3 succeeded
+2026-12-09T08:17:14Z BACKUP 08:17:13 uploaded nightly/2026-12-09T08-17-07Z_eb0de8ce.tar.age: 349899 bytes, sha256=687d2832b8002f6630adbbe6fffa174d67ef9089ee46601488b95debbbc8500b, read back and matched
+2026-12-09T08:17:15Z rclone ERROR : status.json: 501 on attempt 1/3; attempt 2/3 succeeded
+2026-12-09T08:17:15Z BACKUP 08:17:15 DONE nightly/2026-12-09T08-17-07Z_eb0de8ce.tar.age in 8s
