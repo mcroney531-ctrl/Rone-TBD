@@ -1,0 +1,45 @@
+# Full production restore drill, 2026-12-11 (RUNBOOK "Restore: the shared procedure" + "Monthly drill").
+# Disposable project restore-drill-2026-12-11 (e4eab98b-a15f-48a9-98c3-f5f44ebb0879): an empty Postgres
+# (ghcr.io/railwayapp-templates/postgres-ssl:18, same image as production), services restore and smoke.
+# Exported from Railway's log API; no secrets in these lines (the one-time key below is a public key).
+
+## Selected backup
+# nightly/2026-12-10T08-20-17Z_6d8558e4.tar.age (acceptance run 3, scheduled), set as RESTORE_BACKUP_KEY in
+# the restore service's Railway configuration. Rone downloaded it from Cloudflare R2.
+
+## restore (image at 9f5704b, RESTORE_MODE=drill, deployment 2a2c6b68-7ba7-4dc1-a196-62236357dfd9)
+2026-12-11T05:31:31Z BACKUP 05:31:31 key material is held in memory-backed /dev/shm
+2026-12-11T05:31:32Z BACKUP 05:31:32 mode=drill  selected backup: nightly/2026-12-10T08-20-17Z_6d8558e4.tar.age
+2026-12-11T05:31:32Z BACKUP 05:31:32 ONE-TIME PUBLIC KEY: age19g5sqjyy2n3td2w3f94dxha5m0czupem23zy764ulga6gyxrxflsfck7yj
+2026-12-11T05:31:32Z BACKUP 05:31:32 UPLOAD AS:           drill/restore-2a2c6b68-7ba.age   (bucket fs-relay-backups)
+2026-12-11T05:31:32Z BACKUP 05:31:32 waiting up to 60 min for the upload
+# Rone (Windows PowerShell 5.1, via cmd /c): read the key and name from the Railway log and confirmed the
+# selected-backup line; full decrypt check with his key passed; decrypt | re-encrypt to the one-time key
+# passed (the decrypted backup existed only inside the pipe); renamed, uploaded to drill/, deleted locally.
+# age printed its standard warning that the one-time key is not post-quantum (follow-up below).
+2026-12-11T05:51:03Z BACKUP 05:51:03 received drill/restore-2a2c6b68-7ba.age (348440 bytes)
+2026-12-11T05:51:04Z BACKUP 05:51:04 verified provenance: signed by the backup job, backup nightly/2026-12-10T08-20-17Z_6d8558e4.tar.age, taken 2026-12-10T08-20-17Z, server 18.6 (Debian 18.6-1.pgdg13+2)
+2026-12-11T05:51:06Z BACKUP 05:51:06 verified: counts (629 rows), migrations (5), sequence invariant, schema
+2026-12-11T05:51:06Z BACKUP 05:51:06 drill: copied credentials were never committed (deleted inside the restore transaction): agent_credentials
+2026-12-11T05:51:07Z BACKUP 05:51:07 DONE restore into an empty database; one-time key discarded
+
+## smoke (relay at the production commit 59310aa, drill-smoke.mjs and tables.inventory from 9f5704b,
+## deployment 759949a4-658b-4acc-bc23-f058b287f940)
+2026-12-11T05:54:05Z smoke script sha256 5dc2b4061c69deed from 9f5704b, relay build 59310aab791e8c6e58a934614a955877ffc77a53
+2026-12-11T05:54:06Z DRILL ok   restored data has a project and an agent to message  {"project":true,"peer":true}
+2026-12-11T05:54:07Z DRILL ok   relay starts against the restored database (/healthz)
+2026-12-11T05:54:07Z DRILL ok   authenticated whoami with the drill-only token
+2026-12-11T05:54:07Z DRILL ok   get_inbox
+2026-12-11T05:54:07Z DRILL ok   list_events from 0 returns the restored history  {"got":5,"expected":5}
+2026-12-11T05:54:07Z DRILL ok   send_message writes (and the event sequence still advances)
+2026-12-11T05:54:07Z DRILL ok   relay logged no errors  []
+2026-12-11T05:54:07Z DRILL PASS: 0 failed
+
+## Result: PASS. End-to-end time from restore start to smoke PASS: about 23 minutes (mostly the hand-off).
+## Follow-ups (post-production list; not blockers)
+# - restore.sh: generate the one-time key with age-keygen -pq (age 1.3.1 in the image supports it), so the
+#   in-transit file is post-quantum like Rone's own key.
+# - Rone's private key exists in two places (fs-backup folder and a OneDrive-synced folder); pick one.
+## Cleanup
+# - Delete project restore-drill-2026-12-11 (holds restored production data, credentials stripped).
+# - Confirm drill/ in R2 no longer holds restore-2a2c6b68-7ba.age.
