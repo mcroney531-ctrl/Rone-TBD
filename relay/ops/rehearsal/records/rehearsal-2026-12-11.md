@@ -90,3 +90,21 @@ Restricted agent `reh-r`: observe on production project 1, participate on a rehe
 - The lock probes measure read waits. Writes wait on the same locks.
 - The suites authenticate as rehearsal credentials attached to the suite identities claude-a, claude-b and codex-gpt, which also exist in production. This happened only on clones.
 - No restricted credentials or OAuth grants exist in production today. The B8 revocation step is therefore a no-op until one is issued; it was rehearsed with a synthetic restricted agent.
+
+## Teardown and close (2026-12-11)
+- Rone deleted the projects `agent-relay-rehearsal` and `restore-drill-2026-12-11`, plus the earlier synthetic `backup-drill-r5` and `backup-image-check`.
+- Railway's API still returns the four project records (deleted-project retention), but none has a live deployment. Every service, both Postgres instances included, is REMOVED.
+- The restore jobs delete their `drill/` uploads after verifying them.
+- The rehearsal was accepted. The workstream is closed.
+
+## Conditions carried into the production deployments (accepted with the rehearsal)
+1. **Cursor continuity from an existing pre-migration cursor.** After each deploy, a consumer continues `list_events` from a cursor it held *before* the migration. It must receive exactly the events written after that cursor, in order, with none missing. A fresh cursor of 0 alone is not enough.
+2. **Mandatory gate before any rollback to code without R6 enforcement,** even while it is a no-op. All of the following must hold:
+   - Restricted credential issuance is disabled: no `create-agent --scope restricted`, no `set-project-access restrict` and no OAuth grants.
+   - `OAUTH_ENABLED` is off.
+   - No active restricted credential exists. The two checks below must return 0:
+     ```sql
+     select count(*) from agent_credentials c join agents a using (agent_id) where a.scope = 'restricted' and c.revoked_at is null;
+     select count(*) from oauth_grants where revoked_at is null;  -- once 008 exists
+     ```
+   - Only then may code without R6 enforcement serve traffic.
