@@ -61,6 +61,8 @@ messages (the bearer check).
 
 ## Remaining
 
-- Delete oauth-setup (owner stages, applied with accept-deploy).
+- Done 21:14: oauth-setup deleted (owner staged exactly that one change; applied with
+  accept-deploy). Service no longer found; nothing staged; relay stayed on 7f506f13 (no
+  redeploy), /healthz 200, discovery 200.
 - Stage 2 (connector registration, exact callback capture) and owner passkey enrollment:
   separate approvals.
