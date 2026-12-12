@@ -4,7 +4,7 @@ Status: open (unexplained observation, not a confirmed incident). Stage 1 OAuth
 acceptance, owner enrollment and connector registration are blocked until resolved.
 
 Project agent-relay-cockpit, environment production, service relay
-(a8962ef9-5063-4e44-8c75-43efe853ad62). Times UTC. Logs captured 20:2x UTC.
+(a8962ef9-5063-4e44-8c75-43efe853ad62). Times UTC. Logs captured ~20:05 UTC.
 
 ## Deploy-log entries (verbatim)
 
@@ -44,7 +44,10 @@ Deployment ef400bf1-293c-4db9-b9f8-a6efc5392a9e (02bb57b, OAUTH_ENABLED=true; cr
 
 ## Actions
 
-- 20:2x OAuth disabled pending resolution (see below).
+- 20:06 OAUTH_ENABLED=false set on relay; deployment bd7e0090-684d-43cf-b48c-fb459e738e6f
+  live 20:07:21 with no "oauth enabled" line and no railway-ssh entries. /healthz 200;
+  OAuth discovery, protected-resource, /authorize, /register, /token and /owner/* all 404;
+  unauthenticated /mcp 401. Other relay variables unchanged.
 - Pending: owner's manual checks (agent sessions, Railway dashboard agent, tokens/SSH
   keys/members, terminal history, activity feed, email). Then either a positive
   explanation, or a Railway support question plus precautionary rotation of the database
