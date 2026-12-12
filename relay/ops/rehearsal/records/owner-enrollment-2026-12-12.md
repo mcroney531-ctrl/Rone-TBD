@@ -35,5 +35,7 @@ placeholder callback restriction in place). Times UTC.
 
 ## Remaining
 
-- Delete owner-enroll (owner stages, applied with accept-deploy).
+- Done 22:55: owner-enroll deleted (owner staged exactly that change; applied with
+  accept-deploy). Services now: relay, Postgres, relay-backup, relay-backup-manual.
+  /healthz 200, discovery 200.
 - Stage 2: separate approval.
