@@ -42,6 +42,30 @@ Deployment ef400bf1-293c-4db9-b9f8-a6efc5392a9e (02bb57b, OAUTH_ENABLED=true; cr
 - DB inspect 19:55: no unexpected change; 0 OAuth clients/grants/codes/tokens/passkeys;
   0 active restricted credentials.
 
+## Network flows (RailQL flows, relay, 19:30-20:15 UTC)
+
+The only internet UDP flows from relay were the SSH transport: the container's outbound
+connection to 162.220.234.89:4433 (d250dbaa) and 162.220.234.175:4434 (ef400bf1).
+
+| | d250dbaa | ef400bf1 |
+|---|---|---|
+| connect | 19:40:22 out 4173 B/8 pkts, in 3219 B/7 | 19:52:22 out 4168 B/8, in 3296 B/8 |
+| +10 s | in 1439 B | in 1439 B |
+| +20 s | out 1372 B | out 1372 B |
+| +51 s | out 1387 B, in 151 B | out 1387 B, in 151 B |
+| +71 s | out 1395 B | out 1395 B |
+| +3m02s | out 218 B, in 1388 B | out 218 B, in 1388 B |
+| +3m12s | in 1469 B | in 1469 B |
+| +6m24s | out 140 B, in 1407 B | out 140 B, in 1407 B |
+| otherwise | 67 B out / 70-82 B in every 10 s | same |
+| end | last flow 19:52:19 (container stopped) | last flow 19:59:52; log "ended" 20:00:01 |
+
+Both sessions show the same byte schedule at the same offsets: 10-second keepalives
+plus a few identical ~1.4 KB exchanges. That is protocol behaviour of one client
+implementation, not interactive use. No burst large enough to carry an environment dump,
+a file or query output appears in either session. Payload is encrypted, so this cannot
+rule out a tiny command; it does make bulk reading through the shell unlikely.
+
 ## Actions
 
 - 20:06 OAUTH_ENABLED=false set on relay; deployment bd7e0090-684d-43cf-b48c-fb459e738e6f
