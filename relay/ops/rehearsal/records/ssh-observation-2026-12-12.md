@@ -1,0 +1,51 @@
+# Unexplained railway-ssh log entries on relay — 2026-12-12
+
+Status: open (unexplained observation, not a confirmed incident). Stage 1 OAuth
+acceptance, owner enrollment and connector registration are blocked until resolved.
+
+Project agent-relay-cockpit, environment production, service relay
+(a8962ef9-5063-4e44-8c75-43efe853ad62). Times UTC. Logs captured 20:2x UTC.
+
+## Deploy-log entries (verbatim)
+
+Deployment d250dbaa-6b0e-4d84-8af5-0476d73440e0 (02bb57b, OAuth off; created 19:36:49,
+container start 19:37:18, listening 19:37:19):
+
+    19:40:26.592931 [railway-ssh] shell session started
+    19:40:26.593089 [railway-ssh] SSH connected
+    19:52:25.599559 Stopping Container        (replaced by ef400bf1; no "session ended" line)
+
+Deployment ef400bf1-293c-4db9-b9f8-a6efc5392a9e (02bb57b, OAUTH_ENABLED=true; created
+19:51:53, container start 19:52:16, "oauth enabled" 19:52:17):
+
+    19:52:22.814005 [railway-ssh] SSH connected
+    19:52:22.814010 [railway-ssh] shell session started
+    20:00:01.074168 [railway-ssh] shell session ended (exit -1, 7m34s)
+    20:00:01.074172 [railway-ssh] SSH disconnected (connection closed)
+
+## Observations
+
+- One shell was open on d250dbaa from 19:40:26 until that container was replaced. A shell
+  opened on ef400bf1 5s after it started (3s before d250dbaa stopped) and ended at
+  20:00:01 with "connection closed". The pattern fits one client holding a shell on the
+  relay service and reconnecting to the new deployment, not two independent logins.
+- No railway-ssh entries on any other relay deployment since 2026-12-01, on Postgres, or on
+  oauth-setup.
+- Railway status at the time: "SSH access issues for some users" (partial outage, API,
+  identified 19:21 UTC; saved SSH keys missing).
+- The operator (Rone) did not knowingly open a shell. This session's Railway tool calls
+  between 19:30 and 20:00 were reads, variable/service changes on oauth-setup, and the
+  19:51:45 accept-deploy that created ef400bf1; none executes a command in a container.
+- All deployments in the window were created by the owner account (the MCP tools act as it).
+- HTTP log 19:30-20:00: only expected traffic (this session's curl probes, the claude-a
+  kickoff from Claude desktop at 19:47:51, oauth-setup's refusal check at 19:49:42 -> 401).
+- DB inspect 19:55: no unexpected change; 0 OAuth clients/grants/codes/tokens/passkeys;
+  0 active restricted credentials.
+
+## Actions
+
+- 20:2x OAuth disabled pending resolution (see below).
+- Pending: owner's manual checks (agent sessions, Railway dashboard agent, tokens/SSH
+  keys/members, terminal history, activity feed, email). Then either a positive
+  explanation, or a Railway support question plus precautionary rotation of the database
+  password and fingerprint key.
