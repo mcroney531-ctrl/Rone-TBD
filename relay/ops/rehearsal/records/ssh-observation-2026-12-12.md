@@ -66,6 +66,18 @@ implementation, not interactive use. No burst large enough to carry an environme
 a file or query output appears in either session. Payload is encrypted, so this cannot
 rule out a tiny command; it does make bulk reading through the shell unlikely.
 
+## Workspace audit log (read by the owner in the dashboard, ~20:30 UTC)
+
+    19:40:22 UTC  ContainerAccess.shell  agent-relay-cockpit production  by <owner account>
+    19:52:22 UTC  ContainerAccess.shell  agent-relay-cockpit production  by <owner account>
+
+Both match the SSH flow start times to the second. No other ContainerAccess events in
+the log; the deploys at 19:42:59, 19:49:12, 19:54:53 and 20:06:56 have none. Every other
+event that day is Deployment.created by the owner account or Service.removed by Railway
+System (the two temporary check-service deletions). The shells were opened with the
+owner's own Railway identity: dashboard session, CLI login or an API token/connector
+acting as the owner. Event details (source IP, user agent, auth method) pending.
+
 ## Actions
 
 - 20:06 OAUTH_ENABLED=false set on relay; deployment bd7e0090-684d-43cf-b48c-fb459e738e6f
