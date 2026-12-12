@@ -1,6 +1,8 @@
 # Unexplained railway-ssh log entries on relay — 2026-12-12
 
-Status: explained (dashboard-originated, owner's account); see Workspace audit log. Stage 1 OAuth
+Status: CLOSED 2026-12-12 as explained dashboard activity (owner account, caller "dashboard",
+background process). No credential rotation. Railway support inquiry optional, non-blocking.
+OAuth Stage 1 resumed under the original approval.
 acceptance, owner enrollment and connector registration are blocked until resolved.
 
 Project agent-relay-cockpit, environment production, service relay
@@ -102,3 +104,12 @@ opened it, and why, is unknown (optional question to Railway). No credential rot
   keys/members, terminal history, activity feed, email). Then either a positive
   explanation, or a Railway support question plus precautionary rotation of the database
   password and fingerprint key.
+
+## Closure
+
+Accepted by the strategic reviewer (via Rone), ~20:40 UTC: audit evidence identifies the
+owner account, caller "dashboard", membership authorization and background execution;
+with the automated traffic pattern this is explained dashboard activity, not unauthorized
+access. Investigation closed; no rotation; evidence preserved here. Which dashboard
+feature opened the shell is unknown and not a blocker. Next: restore OAUTH_ENABLED=true
+and repeat Stage 1 checks and a fresh 30-minute soak.
