@@ -3,7 +3,6 @@
 Status: CLOSED 2026-12-12 as explained dashboard activity (owner account, caller "dashboard",
 background process). No credential rotation. Railway support inquiry optional, non-blocking.
 OAuth Stage 1 resumed under the original approval.
-acceptance, owner enrollment and connector registration are blocked until resolved.
 
 Project agent-relay-cockpit, environment production, service relay
 (a8962ef9-5063-4e44-8c75-43efe853ad62). Times UTC. Logs captured ~20:05 UTC.
