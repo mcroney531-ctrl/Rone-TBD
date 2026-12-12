@@ -1,6 +1,6 @@
 # Unexplained railway-ssh log entries on relay — 2026-12-12
 
-Status: open (unexplained observation, not a confirmed incident). Stage 1 OAuth
+Status: explained (dashboard-originated, owner's account); see Workspace audit log. Stage 1 OAuth
 acceptance, owner enrollment and connector registration are blocked until resolved.
 
 Project agent-relay-cockpit, environment production, service relay
@@ -76,7 +76,21 @@ the log; the deploys at 19:42:59, 19:49:12, 19:54:53 and 20:06:56 have none. Eve
 event that day is Deployment.created by the owner account or Service.removed by Railway
 System (the two temporary check-service deletions). The shells were opened with the
 owner's own Railway identity: dashboard session, CLI login or an API token/connector
-acting as the owner. Event details (source IP, user agent, auth method) pending.
+acting as the owner.
+
+Event detail for 19:40:22 (event 7ad57e34-69cc-4384-ad8d-1c4c5a5b6286), as shown in the
+dashboard (source IP withheld here):
+
+    target kind deployment, deployment d250dbaa..., service relay, scope "shell"
+    caller "dashboard", grantedVia "member", fingerprint "" (no SSH key)
+    Railway note: "No session information available. The user initiated the event, but the
+    action was executed off-session by a background process."
+
+Conclusion: the shells were opened by Railway's dashboard under the owner's own member
+access, not by the CLI (no key fingerprint), an API token, a connector or another
+identity. Combined with the identical automated traffic and no meaningful data transfer,
+this is classified benign: dashboard-originated background shell. Which dashboard feature
+opened it, and why, is unknown (optional question to Railway). No credential rotation.
 
 ## Actions
 
