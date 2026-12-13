@@ -7,7 +7,7 @@ historical backfill remain gated on Rone's explicit approval.
 
 ## 1. Production channel
 Private channel "full spectrum" (C0CRX6ZFLH3), created by Rone, bot invited. Membership:
-Rone only (owner to confirm the header shows 1 member).
+Rone only: owner confirmed the header shows 1 member (Slack does not count the bot).
 
 ## 2. Alerting
 ALERT_MENTION set to Rone's member ID on the production worker.
@@ -18,7 +18,9 @@ owner-generated token (sealed RELAY_TOKEN; hash prefix 8f60542f; provisioned 15:
 bridge-provision with ops/rehearsal/bridgeprovision.mjs).
 
 ## 4. Cleanup
-bridge-provision (temporary; holds a DATABASE_URL reference) — deletion pending owner staging.
+bridge-provision deleted 15:35 (owner staged exactly that change; applied with accept-deploy).
+Services now: relay, Postgres, relay-backup, relay-backup-manual, slack-bridge (dry run),
+slack-bridge-test. No temporary service holds database access.
 slack-bridge-test (observe on the test project only) is kept until go-live is verified.
 
 ## 5. Prepared worker (posting disabled)
