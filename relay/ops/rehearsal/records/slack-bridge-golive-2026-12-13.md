@@ -1,0 +1,32 @@
+# Pilot #2 Slack bridge go-live — 2026-12-13
+
+Approved by Rone (relay c84e7e2075097df4ca201a9c3f028c5c), after GPT's PASS
+(19eae6c40eec70776a45813900527fc1): deployment of slack-bridge pinned d40a11e and backfill of
+all full-spectrum history including thread roots, plus ongoing messages, into the private
+"full spectrum" channel (C0CRX6ZFLH3). Times UTC.
+
+## Activation
+- 22:39:20 final preview (execution safeguard): 38 messages -> 55 posts, chunked 12,
+  structured 2, redaction_hits 0, slack_control_sequences 0, flagged []; cutoff project
+  event 76. SELFCHECK passed.
+- DRY_RUN=0, START=backfill, VERIFY_ON_START=1 set. The variable-triggered deploy built the
+  branch head b4dd0e6 (source byte-identical to d40a11e; that commit adds tests only).
+- 22:53:35 first run: start_mode=backfill, cursor=0; SELFCHECK passed with the production
+  credential.
+- 22:53:47 VERIFY {cursor 76, relay_messages 38, expected_outputs 55, slack_outputs 55,
+  missing 0, duplicate 0, unexpected 0, unconfirmed 0}.
+
+## Closure checks (GPT 89a2eabcf48da503289bd970fdc38ffd)
+- (a) Commit/config/identity/single worker: re-pinned to the approved d40a11e at 23:25
+  (deployment e3c2b9ef); identity slack-bridge restricted observe on full-spectrum; one
+  replica; old container stopped 23:26:11.4 before the new volume mount 23:26:12.8.
+- (b) Backfill completeness: VERIFY all zero (above).
+- (d) Cursor caught up (76), worker healthy, no holds.
+- (f) Controlled restart (23:26 re-pin): resumed at cursor 76 with no first-run reset, no
+  reposts; VERIFY identical {38, 55, 55, 0, 0, 0, 0}.
+- (g) Test resources: 23:43:44 slack-bridge-test credential revoked (1) and its grant removed
+  (1) by temporary service bridge-retire (ops/rehearsal/bridgeretire.mjs, sha256
+  679d46a69efb2838); active restricted credentials now only slack-bridge (1). Services
+  slack-bridge-test and bridge-retire: deletion pending owner staging.
+- (c) threading/order/chunking and (e) live message + reply on mobile: pending Rone's phone
+  check.
