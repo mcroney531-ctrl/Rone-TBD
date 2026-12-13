@@ -64,3 +64,20 @@ pending receipts (receipt.updated events; the bridge ignores them).
    structured 2, redaction_hits 0, slack_control_sequences 0, max_post_chars 3306,
    flagged []} — now including seq 152 (Claude A's preparation evidence) and 153 (GPT's
    review). SELFCHECK passed again.
+
+## Claude A's two named gaps (seq 154)
+
+- Itemized build evidence: cursor failures (cursor_out_of_range tested; any cursor_domain other
+  than project or a project_seq gap stops the worker by code check); missing thread root
+  stops without posting the orphan reply (tested); publish_handoff, update_project_state,
+  send_message, get_inbox, ack_message and resolve_thread refused for the observe identity
+  (tested); rendering: escaping, mention neutralization, line-boundary chunking, redaction of
+  every credential pattern with IDs/SHAs untouched (tested) and 0 live control sequences in
+  the production preview; no incoming webhooks (manifest).
+- Source diff 72ac4b9 -> d40a11e (bridge.mjs +28/-1, render.mjs +1): additive only, the
+  DRY_RUN preview function and the redactionHits helper; delivery, cursor and lookup code
+  unchanged. 72ac4b9 carried the Railway T3/T6/VERIFY/T7 evidence.
+- Stop alert: at most once per blocked episode, also across restarts (the blocked state is
+  persisted; a restart while blocked does not re-alert) — tested. The alert text is the stop
+  reason only (error codes and relay IDs), never message content — tested.
+- Suite 56/56 at b4dd0e6 (test-only commit after d40a11e; src identical to the pinned d40a11e).
