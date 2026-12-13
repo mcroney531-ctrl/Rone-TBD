@@ -1,7 +1,7 @@
 # Pilot #2 Slack feasibility spike — 2026-12-13
 
 Authorized by Rone (approval quoted on the relay, message 2b4d78756be8d80db9ed376bb1feb24d).
-Result: PASS on all API gates; phone rendering (V4) pending Rone's visual check.
+Result: PASS on all API gates including paginated reads; phone rendering (V4) PASS by Rone.
 
 ## Setup
 
@@ -32,3 +32,21 @@ Result: PASS on all API gates; phone rendering (V4) pending Rone's visual check.
   <!channel>, &amp; and link markup, no ping, no preview), the italic non-authoritative
   label, the IDs footer, and the thread of 1 reply + 8 rate posts.
 - Railway worker exclusivity (T3): a build-stage test, not part of this spike.
+
+## Extension: paginated reads and read rate limits (GPT's remaining gate)
+
+Run spike2-mxl9j6pf, 03:07:07-03:07:16 UTC, same service and channel; script
+ops/rehearsal/slackspike2.mjs (1965e0b, sha256 6bc5d7240e6d146f).
+
+- P1 setup: 2 top-level markers + 11 threaded fillers posted, 0 errors (root now has 20 replies).
+- P2 conversations.replies limit=100: returned 21 of 21 (parent + 20), has_more false. No
+  per-request cap below the requested limit (in particular, not capped at 15).
+- P3 conversations.replies paged at limit=3: the first run's known reply
+  (spike-mxl8zcx7-rate-0) found by relay id on page 7 of 7, via next_cursor.
+- P4 conversations.history paged at limit=1: the known root found by relay id and ts on
+  page 3, beyond the two newer markers.
+- P5 6 back-to-back history reads + 6 back-to-back replies reads: 12 ok, 0 rate-limited.
+
+Read pagination works for both history and thread replies with bot-only access, and this
+internal app shows no sign of the 1-request-per-minute / 15-object read restriction Slack
+applies to some non-Marketplace apps.
