@@ -69,5 +69,6 @@ full-spectrum only, 0 active bearer credentials; ops-r6-check no grants, 0 crede
 
 ## Remaining
 
-- Delete connector-check (owner stages, applied with accept-deploy).
+- Done 00:31: connector-check deleted (owner staged exactly that change; applied with
+  accept-deploy). Nothing staged; relay stayed on 4341785e.
 - Collaboration stays in full-spectrum; no other grants.
