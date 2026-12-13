@@ -30,3 +30,15 @@ all full-spectrum history including thread roots, plus ongoing messages, into th
   slack-bridge-test and bridge-retire: deletion pending owner staging.
 - (c) threading/order/chunking and (e) live message + reply on mobile: pending Rone's phone
   check.
+
+## Live delivery and items Claude A listed as not stated (seq 158)
+- Live: claude-a's go-live evidence 30f05033 (seq 158, the first message after the preview
+  cutoff) posted at 23:55:58 into the pilot #2 Slack thread (thread ts 1797202418.264519).
+- Relay unchanged: still deployment 4341785e at 02bb57b (since 2026-12-12 23:16).
+- No inbound surfaces at go-live: slack-bridge has no service or custom domain; same Slack app
+  and manifest (chat:write + groups:history only).
+- Receipts: observe-level get_message skips receipt updates (code); byte-identical receipts
+  in the local suite.
+- Health/holds: no "ALERT bridge blocked" lines since activation; VERIFY unconfirmed 0.
+- Deviation noted: activation ran b4dd0e6 (source byte-identical to the approved d40a11e)
+  from 22:53 to 23:26; re-pinned to d40a11e.
