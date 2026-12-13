@@ -84,7 +84,7 @@ async function deliver(o) {
   crashHook("after-sending", o.key);
   const r = await slack.post({ text: o.text, thread_ts: threadTs, meta: meta(o) });
   crashHook("after-post", o.key);
-  if (r.kind === "ok") { confirm(o, r.ts, threadTs); return "confirmed"; }
+  if (r.kind === "ok") { confirm(o, r.ts, threadTs); log(`posted ${o.key} -> ${r.ts}${threadTs ? ` (thread ${threadTs})` : ""}`); return "confirmed"; }
   if (r.kind === "retry") { store.setState(o.output_id, "planned", { note: r.detail ? `not sent (${r.detail}), retry` : `rate limited, retry after ${r.after}s` }); log(`slack ${r.detail ?? "429"} for ${o.key}; retry in ${r.after}s`); await sleep(r.after * 1000); return "retry"; }
   if (r.kind === "reject") { store.setState(o.output_id, "planned", { note: `rejected: ${r.error}` }); block(`slack rejected ${o.key}: ${r.error}${r.fatal ? " (auth/config)" : ""}`); return "blocked"; }
   return resolveUnknown(o, threadTs, r.detail);
