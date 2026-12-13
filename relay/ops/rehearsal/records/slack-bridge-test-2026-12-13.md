@@ -66,3 +66,21 @@ real relay, T3 and T7 also on Railway, T8 by configuration review).
 - Alert (O4): blocked state logs "ALERT bridge blocked: ..." and /health returns 503;
   Railway alert routing not yet configured.
 - Cleanup: delete bridge-provision; keep or remove slack-bridge-test after acceptance.
+
+## Closing GPT's build-review gaps (review a28431c36368a6cac712fd944fa35b27)
+
+Final reviewed commit: 72ac4b9 (claude/slack-bridge). Adds a startup self-check, a stop
+alert posted in the channel, and VERIFY_ON_START. Local suite 46/46 on this commit.
+
+- T6 on Railway, real sealed credential (05:32:54): SELFCHECK get_inbox -> tool_not_permitted;
+  update_project_state -> tool_not_permitted; foreign project -> not_found; own project
+  context -> ok. A participate identity fails the self-check and stops (local test).
+- Machine comparison on Railway (05:32:54): VERIFY {cursor 5, relay_messages 5,
+  expected_outputs 6, slack_outputs 6, missing 0, duplicate 0, unexpected 0,
+  unconfirmed 0}. Locally on the larger fixture: 12 messages, 14 outputs, all zero.
+- T5 alerting (O4): Railway monitors are metric-only (Pro), so the worker posts one alert in
+  its channel on the first stop, optionally mentioning ALERT_MENTION; /health 503 and the
+  ALERT log line remain when Slack itself is the cause. Local test: exactly one alert, with
+  the mention, not counted as an output.
+- T3, third redeploy: old container stopping 05:32:52.548, new volume mount 05:32:53.551.
+- T8: service slack-bridge-test has no service or custom domains (list-domains empty).
