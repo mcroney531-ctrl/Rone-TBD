@@ -240,6 +240,7 @@ const J = tmp(); const before3 = slack.msgs.length;
 b = bridge(baseEnv(J, { DRY_RUN: "1" }));
 const pline = await until(() => (b.log.match(/PREVIEW (\{.*\})/) || [])[1]);
 const pv = pline ? JSON.parse(pline) : {};
+check(pv.slack_control_sequences === 0, "Dry run: no live Slack control sequences in rendered output (mentions/markup escaped)", { control: pv.slack_control_sequences });
 check(pv.messages > 0 && pv.redaction_hits >= 1 && slack.msgs.length === before3 && meta(J, "cursor") === null, "Dry run: full history rendered, redaction hit reported, nothing posted, no cursor written", pv);
 await stop(b);
 

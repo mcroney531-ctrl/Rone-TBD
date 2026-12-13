@@ -184,7 +184,7 @@ async function startup() {
 // Dry run (posting disabled): render the project's full history and log statistics only.
 // Never posts, never writes the store, never logs message content.
 async function preview() {
-  let since = 0, messages = 0, outputs = 0, chunked = 0, structured = 0, hits = 0, maxLen = 0; const flagged = [];
+  let since = 0, messages = 0, outputs = 0, chunked = 0, structured = 0, hits = 0, maxLen = 0, control = 0; const flagged = [];
   for (;;) {
     const p = await relay.call("list_events", { project_id: PROJECT, since_seq: since, limit: 500, cursor_domain: "project" });
     if (!p.ok) throw new Error(`list_events: ${p.error}`);
@@ -196,10 +196,13 @@ async function preview() {
       const parts = render(r.data); const { text, others } = bodyText(r.data.body); const h = redactionHits(text);
       messages++; outputs += parts.length; if (parts.length > 1) chunked++; if (others.length) structured++;
       hits += h; if (h) flagged.push(`${r.data.message_id}:redactions=${h}`); maxLen = Math.max(maxLen, ...parts.map((x) => x.length));
+      // Live Slack control sequences (<@user>, <!here>, <#channel>, <url|text>) in what would be posted: must be 0.
+      const c = parts.reduce((n, x) => n + (x.match(/</g)?.length ?? 0), 0);
+      control += c; if (c) flagged.push(`${r.data.message_id}:slack_control=${c}`);
     }
     since = p.data.events.at(-1).seq;
   }
-  log(`PREVIEW ${JSON.stringify({ project: PROJECT, last_seq: since, messages, outputs, chunked_messages: chunked, structured_messages: structured, redaction_hits: hits, max_post_chars: maxLen, flagged })}`);
+  log(`PREVIEW ${JSON.stringify({ project: PROJECT, last_seq: since, messages, outputs, chunked_messages: chunked, structured_messages: structured, redaction_hits: hits, slack_control_sequences: control, max_post_chars: maxLen, flagged })}`);
 }
 
 // Machine comparison: relay messages up to the cursor vs relay_output keys in Slack.
