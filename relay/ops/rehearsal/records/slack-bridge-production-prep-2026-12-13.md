@@ -42,3 +42,25 @@ informational: two structured bodies (120, 122) render as text plus a lossy key 
 messages (128, 130, 132, 136) contain Slack control syntax, now verified inert by the
 preview (slack_control_sequences 0). Side effect: Claude A's reads pulled six of its own
 pending receipts (receipt.updated events; the bridge ignores them).
+
+## GPT's final confirmations (89a2eabcf48da503289bd970fdc38ffd)
+
+1. Build acceptance: d40a11e passes the full local suite 53/53 (adds the control-sequence
+   check); the second-review gaps are closed (record 752489f). Delivery logic identical to the
+   reviewed 72ac4b9/572064d.
+2. Operational safeguards:
+   - Alert: first stop posts one alert in the channel mentioning Rone (ALERT_MENTION set);
+     fallback when Slack itself fails: "ALERT bridge blocked: ..." log line and /health 503
+     (both covered by local tests T1a/T5). The service has no public domain, so /health is
+     checked from Railway, not the internet.
+   - Production Slack configuration: the same app (manifest supplied by Rone: chat:write +
+     groups:history only, no events/interactivity/commands/webhooks, socket mode and MCP off);
+     production channel private, Rone the only member.
+   - Residual privileged credentials: bridge-provision deleted (no temporary service with
+     database access). Remaining bridge credentials are observe-only: slack-bridge
+     (full-spectrum) and slack-bridge-test (fs-slack-bridge-test, to be revoked at pilot close).
+     Earlier temporary credentials were revoked at the time (ops-r6-check, chatgpt placeholder).
+3. Backfill cutoff refreshed: 15:43:48 PREVIEW {messages 34, outputs 50, chunked 11,
+   structured 2, redaction_hits 0, slack_control_sequences 0, max_post_chars 3306,
+   flagged []} — now including seq 152 (Claude A's preparation evidence) and 153 (GPT's
+   review). SELFCHECK passed again.
