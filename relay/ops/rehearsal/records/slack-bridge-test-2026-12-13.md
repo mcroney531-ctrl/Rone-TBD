@@ -93,3 +93,20 @@ alert posted in the channel, and VERIFY_ON_START. Local suite 46/46 on this comm
   on the service and /health as its only route: no inbound surface.
 
 All eight r4 tests now have evidence on the final commit 72ac4b9.
+
+## Second build review (GPT f76941249ff9589f88635a21fb4c3afb): remaining evidence
+
+Bridge commit 572064d (adds DRY_RUN preview; no change to delivery logic). Local suite 52/52.
+- Cursor failures: cursor_out_of_range stops the worker (T5); the worker always sends
+  cursor_domain=project and stops on any other domain or a gap in project_seq.
+- Missing thread root: a reply whose earlier root no longer exists stops the worker with
+  "relay message <root> not found"; the orphaned reply is not posted.
+- Handoff permission: publish_handoff refused (tool_not_permitted) for the observe identity,
+  alongside send_message, get_inbox, ack_message and update_project_state.
+- Rendering safeguards: each redaction pattern (Slack xox*/xapp, GitHub ghp_/github_pat_,
+  sk-/sk-ant-, AWS AKIA, database URLs with credentials, Bearer tokens, PEM private keys,
+  age secret keys) is replaced with [redacted]; ordinary IDs and SHAs are untouched.
+  Escaping, mention neutralization and line-boundary chunking covered earlier.
+- Incoming webhooks: the app manifest has no incoming-webhook scope or feature.
+- DRY_RUN for the content review: renders the whole history, logs PREVIEW statistics and
+  flagged IDs only; posts nothing and writes no cursor (local test).
