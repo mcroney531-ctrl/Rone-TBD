@@ -18,6 +18,8 @@ working when Slack or the bridge is down. Slack is a lossy view; the relay is au
 | `START` | First run only: `backfill` (from the first event) or `now` (from deploy time). Owner decision O1 |
 | `STORE_DIR` | Volume mount for the SQLite store and the worker lock (default `/data`) |
 | `POLL_MS` | Default 5000 |
+| `ALERT_MENTION` | Optional Slack user ID (e.g. `U0123ABCD`) mentioned in the stop alert |
+| `VERIFY_ON_START` | `1`: after catching up, compare every relay message against Slack and log `VERIFY {...}` |
 
 Run as **one replica** with a volume at `STORE_DIR`. The worker holds an exclusive lock on
 `worker.lock.db` for its lifetime; a second worker on the same store exits with code 3.
@@ -37,11 +39,19 @@ output key.
 - The cursor advances, in one transaction with the event record, only after all of a
   message's outputs are confirmed. Other event kinds advance it directly.
 
+## Startup self-check
+
+With its real credential the worker confirms it is read-only and blind to other projects
+(`get_inbox` and `update_project_state` refused, a foreign project `not_found`, its own
+project readable) and logs `SELFCHECK ...`. Anything else stops it.
+
 ## Stop conditions (worker blocks; `/health` returns 503; log line `ALERT bridge blocked: …`)
 
 Cursor gap or `cursor_out_of_range` / `cursor_domain_changed`; a missing message or thread
 root; Slack auth/config errors or any rejected post; a held output; an unrestricted relay
-identity; a store belonging to another project; a first run without `START`.
+identity or a failed self-check; a store belonging to another project; a first run without
+`START`. On the first stop the worker posts one alert in its channel (mentioning
+`ALERT_MENTION` if set); if Slack itself is the problem, `/health` and the log line remain.
 
 ## Operator runbook
 
@@ -59,7 +69,7 @@ identity; a store belonging to another project; a first run without `START`.
 ## Tests
 
 `RELAY_DIR=<built relay> PG_URL=postgresql://user:pass@host:5432 npm test` runs the local
-acceptance suite against a real relay on a scratch database and a fake Slack server: T1 crash
+acceptance suite (46 checks) against a real relay on a scratch database and a fake Slack server: T1 crash
 windows, T2 unclear timeouts, T3 exclusivity (local), T4 outage, T5 stop conditions, T6
 permissions and unchanged receipts, plus backfill, threading, chunking, redaction, 429 and
 earlier-root hydration. T3 on Railway and T7 (phone rendering) run in the deployed test.

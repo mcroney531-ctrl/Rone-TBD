@@ -28,9 +28,17 @@ const hooks = env.BRIDGE_TEST_HOOKS === "1";
 let lastSuccess = null, status = "starting";
 
 function block(reason) {
-  if (!store.get("blocked")) { store.set("blocked", reason); store.set("blocked_at", store.now()); }
+  const first = !store.get("blocked");
+  if (first) { store.set("blocked", reason); store.set("blocked_at", store.now()); }
   status = "blocked";
   log(`ALERT bridge blocked: ${reason}`);
+  if (first) {
+    // One alert per block, in the channel, optionally mentioning the operator (ALERT_MENTION = Slack user ID).
+    const who = /^[UW][A-Z0-9]{6,}$/.test(env.ALERT_MENTION ?? "") ? `<@${env.ALERT_MENTION}> ` : "";
+    const safe = reason.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    slack.alert(`${who}:rotating_light: *Relay → Slack bridge stopped* for project \`${PROJECT}\`: ${safe}\nThe relay is unaffected; nothing more will be posted until the operator resolves this (see the bridge runbook).`)
+      .then((ok) => log(ok ? "alert posted to the channel" : "alert could not be posted to Slack; /health and logs only"));
+  }
 }
 const blocked = () => store.get("blocked");
 function crashHook(point, key) {
@@ -150,6 +158,15 @@ async function startup() {
   const auth = await slack.authTest();
   if (!auth?.ok) { block(`slack auth.test: ${auth?.error ?? "no response"}`); return; }
   log(`relay identity ${who.data.agent_id} (restricted); slack bot ${auth.user} in ${auth.team}; project ${PROJECT}; channel ${env.SLACK_CHANNEL}`);
+  // Self-check with the real credential: the identity must be read-only and blind to other projects.
+  const inbox = await relay.call("get_inbox", { project_id: PROJECT });
+  const state = await relay.call("update_project_state", { project_id: PROJECT, expected_version: 1, patch: { phase: "bridge-selfcheck-must-be-refused" } });
+  const foreign = await relay.call("list_events", { project_id: "__bridge_selfcheck_no_such_project__" });
+  const ctx = await relay.call("get_project_context", { project_id: PROJECT });
+  log(`SELFCHECK get_inbox -> ${inbox.ok ? "ALLOWED" : inbox.error}; update_project_state -> ${state.ok ? "ALLOWED" : state.error}; foreign project -> ${foreign.ok ? "ALLOWED" : foreign.error}; own project context -> ${ctx.ok ? "ok" : ctx.error}`);
+  if (inbox.ok || state.ok || foreign.ok || inbox.error !== "tool_not_permitted" || state.error !== "tool_not_permitted" || foreign.error !== "not_found" || !ctx.ok) {
+    block("self-check failed: the relay identity is not observe-only on this project"); return;
+  }
   if (store.get("project") && store.get("project") !== PROJECT) { block(`store belongs to project ${store.get("project")}, configured ${PROJECT}`); return; }
   if (store.get("cursor") === null) {
     const mode = env.START;
@@ -163,8 +180,40 @@ async function startup() {
   if (store.outputsInState("held").length) block(`${store.outputsInState("held").length} held output(s) await operator resolution`);
 }
 
+// Machine comparison: relay messages up to the cursor vs relay_output keys in Slack.
+async function verify() {
+  const cursor = store.cursor(); let since = 0; const mids = [];
+  for (;;) {
+    const p = await relay.call("list_events", { project_id: PROJECT, since_seq: since, limit: 500, cursor_domain: "project" });
+    if (!p.ok) throw new Error(`list_events: ${p.error}`);
+    const ev = p.data.events.filter((e) => e.seq <= cursor);
+    for (const e of ev) if (e.kind === "message.sent") mids.push(e.payload.message_id);
+    if (!p.data.events.length || p.data.events.at(-1).seq >= cursor) break;
+    since = p.data.events.at(-1).seq;
+  }
+  const expected = [], unconfirmed = [];
+  for (const mid of mids) {
+    const outs = store.outputsFor(mid).filter((o) => o.role === "message");
+    if (!outs.length) unconfirmed.push(`${mid}:no-outputs`);
+    for (const o of outs) { expected.push(o.key); if (o.state !== "confirmed") unconfirmed.push(o.key); }
+  }
+  for (const o of store.db.prepare(`select key from outputs where role = 'root'`).all()) expected.push(o.key);
+  const found = await slack.scanKeys();
+  const missing = expected.filter((k) => !found.has(k));
+  const duplicate = [...found].filter(([, n]) => n > 1).map(([k]) => k);
+  const unexpected = [...found.keys()].filter((k) => !expected.includes(k));
+  const r = { cursor, relay_messages: mids.length, expected_outputs: expected.length, slack_outputs: [...found.values()].reduce((a, b) => a + b, 0), missing: missing.length, duplicate: duplicate.length, unexpected: unexpected.length, unconfirmed: unconfirmed.length };
+  log(`VERIFY ${JSON.stringify(r)}${missing.length || duplicate.length || unexpected.length || unconfirmed.length ? " details " + JSON.stringify({ missing, duplicate, unexpected, unconfirmed }) : ""}`);
+  return r;
+}
+
 let backoff = 1000;
 try { await startup(); } catch (e) { log(`startup error: ${e.message}`); }
+if (env.VERIFY_ON_START === "1" && !blocked()) {
+  // Catch up first, then compare.
+  try { for (let i = 0; i < 100; i++) { const before = store.cursor(); await tick(); if (blocked() || store.cursor() === before) break; } await verify(); }
+  catch (e) { log(`verify error: ${e.message}`); }
+}
 for (;;) {
   try { await tick(); backoff = 1000; await sleep(blocked() ? 30000 : POLL); }
   catch (e) { log(`transient error: ${e.message}; retry in ${backoff / 1000}s`); await sleep(backoff); backoff = Math.min(backoff * 2, 60000); }

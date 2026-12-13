@@ -51,6 +51,35 @@ export function slackClient({ token, channel, base = "https://slack.com/api", ti
     return null;
   }
 
+  /** Every relay_output key in the channel (top level + thread replies) with its count. */
+  async function scanKeys() {
+    const counts = new Map(); const roots = [];
+    const add = (m) => { const k = m.metadata?.event_type === "relay_output" ? m.metadata.event_payload?.key : null; if (k) counts.set(k, (counts.get(k) ?? 0) + 1); };
+    let cursor;
+    for (let page = 0; page < 200; page++) {
+      const r = await call("conversations.history", { channel, include_all_metadata: "true", limit: "200", ...(cursor ? { cursor } : {}) }, true);
+      if (!r.j?.ok) throw new Error(`history: ${r.status} ${r.j?.error ?? ""}`);
+      for (const m of r.j.messages) { add(m); if (m.reply_count) roots.push(m.ts); }
+      cursor = r.j.response_metadata?.next_cursor || undefined; if (!cursor) break;
+    }
+    for (const ts of roots) {
+      let c;
+      for (let page = 0; page < 200; page++) {
+        const r = await call("conversations.replies", { channel, ts, include_all_metadata: "true", limit: "200", ...(c ? { cursor: c } : {}) }, true);
+        if (!r.j?.ok) throw new Error(`replies: ${r.status} ${r.j?.error ?? ""}`);
+        for (const m of r.j.messages) if (m.ts !== ts) add(m);
+        c = r.j.response_metadata?.next_cursor || undefined; if (!c) break;
+      }
+    }
+    return counts;
+  }
+
+  /** Operator alert in the channel (outbound only). Returns true if Slack accepted it. */
+  async function alert(text) {
+    try { const r = await call("chat.postMessage", { channel, text, unfurl_links: false, unfurl_media: false, metadata: { event_type: "relay_bridge_alert", event_payload: { at: new Date().toISOString() } } }); return !!r.j?.ok; }
+    catch { return false; }
+  }
+
   async function authTest() { const r = await call("auth.test", {}); return r.j; }
-  return { post, lookup, authTest };
+  return { post, lookup, scanKeys, alert, authTest };
 }

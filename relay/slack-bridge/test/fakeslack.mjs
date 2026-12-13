@@ -21,7 +21,7 @@ export function fakeSlack(port) {
         return json(res, 200, { ok: true, ts: rec.ts, message: rec });
       }
       if (m === "conversations.history") {
-        const top = msgs.filter((x) => !x.thread_ts).slice().reverse();
+        const top = msgs.filter((x) => !x.thread_ts).slice().reverse().map((x) => ({ ...x, reply_count: msgs.filter((y) => y.thread_ts === x.ts).length }));
         const off = Number(q.cursor || 0), lim = Number(q.limit || 100), page = top.slice(off, off + lim);
         return json(res, 200, { ok: true, messages: page, has_more: off + lim < top.length, response_metadata: { next_cursor: off + lim < top.length ? String(off + lim) : "" } });
       }

@@ -81,13 +81,15 @@ check((await perm("get_message", { message_id: om })) === "not_found", "T6 bridg
 
 // ---- bridge helpers ----
 const slack = fakeSlack(SPORT); await slack.start();
-const baseEnv = (dir, extra = {}) => ({ RELAY_URL, RELAY_TOKEN: BRIDGE_TOKEN, PROJECT_ID: P, SLACK_BOT_TOKEN: "xoxb-fake", SLACK_CHANNEL: "CFAKE", SLACK_API_BASE: `http://127.0.0.1:${SPORT}/api`, STORE_DIR: dir, POLL_MS: "300", SLACK_TIMEOUT_MS: "1500", PORT: String(18100 + Math.floor(Math.random() * 800)), START: "backfill", ...extra });
+const baseEnv = (dir, extra = {}) => ({ RELAY_URL, RELAY_TOKEN: BRIDGE_TOKEN, PROJECT_ID: P, SLACK_BOT_TOKEN: "xoxb-fake", SLACK_CHANNEL: "CFAKE", SLACK_API_BASE: `http://127.0.0.1:${SPORT}/api`, STORE_DIR: dir, POLL_MS: "300", SLACK_TIMEOUT_MS: "1500", PORT: String(18100 + Math.floor(Math.random() * 800)), START: "backfill", ALERT_MENTION: "U0TESTOWNER", ...extra });
 function bridge(env) { const p = spawn("node", ["--no-warnings", BRIDGE, "run"], { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] }); p.log = ""; p.stdout.on("data", (d) => (p.log += d)); p.stderr.on("data", (d) => (p.log += d)); p.exited = new Promise((r) => p.on("exit", (c) => r(c))); procs.push(p); return p; }
 const cli = (dir, ...a) => run("node", ["--no-warnings", BRIDGE, ...a], { STORE_DIR: dir });
 const meta = (dir, key) => { let s; try { s = new DatabaseSync(join(dir, "bridge.db")); return s.prepare("select value from meta where key = ?").get(key)?.value ?? null; } catch { return null; } finally { s?.close(); } };
 const maxSeq = async () => Number((await db.query(`select coalesce(max(project_seq),0) m from events where project_id = $1`, [P])).rows[0].m);
 const caughtUp = (dir) => until(async () => Number(meta(dir, "cursor") ?? -1) === (await maxSeq()), 25000);
 const postsFor = (mid) => slack.msgs.filter((m) => m.metadata?.event_payload?.relay_message_id === mid);
+const outputs = () => slack.msgs.filter((m) => m.metadata?.event_type === "relay_output");
+const alerts = () => slack.msgs.filter((m) => m.metadata?.event_type === "relay_bridge_alert");
 const health = async (port) => { const r = await fetch(`http://127.0.0.1:${port}/health`).catch(() => null); return r ? { code: r.status, body: await r.json() } : null; };
 const stop = async (p) => { if (p.exitCode === null) { p.kill("SIGTERM"); await p.exited; } };
 const tmp = () => mkdtempSync(join(tmpdir(), "bridge-"));
@@ -103,8 +105,9 @@ check(c3.length === 3 && !c3[0].thread_ts && c3[1].thread_ts === c3[0].ts && c3[
 check(postsFor(m4)[0]?.text.includes("Other structured fields (not shown): patch (object, 1 keys), criteria (list of 3)"), "T0 structured keys summarized");
 const t5 = postsFor(m5)[0]?.text ?? "";
 check(t5.includes("[redacted]") && !t5.includes("xoxb-1234") && t5.includes("&lt;!here&gt;") && t5.includes("&lt;@U1&gt;") && t5.includes("a&amp;b"), "T0 credential redacted; mentions and markup escaped");
+check(b.log.includes("SELFCHECK get_inbox -> tool_not_permitted; update_project_state -> tool_not_permitted; foreign project -> not_found; own project context -> ok"), "T6 startup self-check with the real credential: read-only, blind to other projects");
 check(slack.msgs.every((m) => m.text.includes("Visibility projection of the relay. Not authoritative; summaries are lossy.") && m.text.includes("relay message `") && m.unfurl_links === false), "T0 every post carries the label, full relay IDs, unfurls off");
-check(new Set(slack.msgs.map((m) => m.metadata.event_payload.key)).size === slack.msgs.length && slack.msgs.length === 7, "T0 7 outputs, every metadata key unique (no duplicates)", { posts: slack.msgs.length });
+check(new Set(outputs().map((m) => m.metadata.event_payload.key)).size === outputs().length && outputs().length === 7, "T0 7 outputs, every metadata key unique (no duplicates)", { posts: slack.msgs.length });
 check(!postsFor(om).length, "T0 nothing from the other project");
 check((await receipts()) === before, "T6 receipts unchanged after the bridge read every message");
 const h0 = await health(envA.PORT); check(h0?.code === 200 && h0.body.status === "ok" && h0.body.cursor === (await maxSeq()), "T0 /health ok with current cursor", h0?.body);
@@ -135,6 +138,7 @@ check((await b.exited) === 137 && postsFor(m9).length === 0, "T1a crashed betwee
 b = bridge(envA);
 check(!!(await until(() => meta(A, "blocked"))) && postsFor(m9).length === 0, "T1a restart: unknown outcome, one lookup, not found -> held and blocked, never resent", { blocked: meta(A, "blocked") });
 const hb = await health(envA.PORT); check(hb?.code === 503 && hb.body.status === "blocked", "T1a /health reports blocked (503)");
+check(alerts().length === 1 && alerts()[0].text.includes("<@U0TESTOWNER>") && alerts()[0].text.includes("bridge stopped") && !alerts()[0].metadata.event_payload.key, "T5 one alert posted to the channel, mentioning the operator, not counted as an output");
 await stop(b);
 const held = JSON.parse((await cli(A, "status")).out).held;
 await cli(A, "resolve", String(held[0].id), "planned"); await cli(A, "clear-block");
@@ -159,7 +163,12 @@ const held2 = JSON.parse((await cli(A, "status")).out).held; await cli(A, "resol
 b = bridge(envA);
 check(!!(await caughtUp(A)) && postsFor(m12).length === 1, "T2b after operator resolution: delivered once");
 await stop(b);
-check(new Set(slack.msgs.map((m) => m.metadata.event_payload.key)).size === slack.msgs.length, "No duplicate output across all runs", { posts: slack.msgs.length });
+check(new Set(outputs().map((m) => m.metadata.event_payload.key)).size === outputs().length, "No duplicate output across all runs", { posts: outputs().length });
+b = bridge({ ...envA, VERIFY_ON_START: "1" });
+const vline = await until(() => (b.log.match(/VERIFY (\{.*?\})/) || [])[1]);
+const v = vline ? JSON.parse(vline) : {};
+check(v.missing === 0 && v.duplicate === 0 && v.unexpected === 0 && v.unconfirmed === 0 && v.relay_messages > 0 && v.slack_outputs === v.expected_outputs, "Machine comparison: every relay message accounted for, 0 missing / 0 duplicate / 0 unexpected", v);
+await stop(b);
 
 // ---- T5 stop conditions ----
 const B = tmp(); const envB = baseEnv(B, { START: "now" });
@@ -185,6 +194,10 @@ const E = tmp(); const unrestricted = await agent("t-wide", "all");
 b = bridge(baseEnv(E, { RELAY_TOKEN: unrestricted }));
 check((await until(() => meta(E, "blocked")))?.includes("requires an observe-only restricted identity") ?? false, "T5 refuses to run with an unrestricted relay identity");
 await stop(b);
+const H = tmp(); const partTok = await agent("t-part", "restricted", [{ projectId: P, access: "participate" }]);
+b = bridge(baseEnv(H, { RELAY_TOKEN: partTok }));
+check((await until(() => meta(H, "blocked")))?.includes("self-check failed") ?? false, "T5 self-check stops a participate (not observe-only) identity");
+await stop(b);
 const F = tmp(); b = bridge(baseEnv(F, { START: "" }));
 check((await until(() => meta(F, "blocked")))?.includes("START=backfill or START=now") ?? false, "T5 first run without an explicit start mode (O1) stops");
 await stop(b);
@@ -206,6 +219,6 @@ await stop(b);
 for (const p of procs) if (p.exitCode === null) p.kill("SIGTERM");
 await slack.stop(); await db.end(); await sleep(500);
 await admin.query(`drop database ${DBNAME} with (force)`); await admin.end();
-for (const d of [A, B, C, D2, E, F, G]) rmSync(d, { recursive: true, force: true });
+for (const d of [A, B, C, D2, E, F, G, H]) rmSync(d, { recursive: true, force: true });
 console.log(`\n${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);
