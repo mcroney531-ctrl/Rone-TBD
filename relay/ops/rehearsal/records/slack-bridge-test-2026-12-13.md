@@ -1,0 +1,68 @@
+# Pilot #2 Slack bridge: build and isolated test — 2026-12-13
+
+Authorized by Rone (relay message 79294457547ccc3fa0d24faa558e1087) under plan r4
+(5e642d72e5537034527332a3ebeac42d). Production deployment and historical backfill remain
+separate approvals. Result: build complete; all eight r4 tests pass (T1-T6 locally against a
+real relay, T3 and T7 also on Railway, T8 by configuration review).
+
+## Build (branch claude/slack-bridge, relay/slack-bridge/; relay code unchanged)
+
+- 1cd8e10 worker, store, Slack/relay clients, render, local suite.
+- 7b8a2de @modelcontextprotocol/sdk 1.30.0 -> 1.32.2 (npm audit: 6 advisories in <=1.31.0;
+  the client-side one, cross-origin redirects re-sending headers, applied to the bridge);
+  one log line per confirmed post. The relay itself still runs 1.30.0 and uses the SDK's
+  server transport and OAuth router: raised as a separate item, not changed here.
+- 260f503 long bodies split at a line break or space and escaped after splitting (found
+  on the phone check: parts were cut mid-sentence and could split an escaped entity).
+
+## Local acceptance suite: 42/42 (relay 02bb57b on scratch Postgres, fake Slack)
+
+- T1 crash windows: crash after 'sending' saved -> restart, one lookup, not found -> held,
+  blocked, /health 503, nothing resent; operator resolve -> delivered once. Crash after
+  Slack accepted -> restart, lookup finds it -> confirmed, no duplicate.
+- T2 unclear timeouts: accepted-then-timeout -> reconciled, one post; never accepted ->
+  held, operator resolve -> one post.
+- T3 exclusivity: a second worker on the same store exits (code 3).
+- T4 outage (connection refused): cursor holds, not blocked; after recovery both
+  messages delivered once, in order, threading intact. 429 + Retry-After honoured.
+- T5 stop conditions: Slack invalid_auth, missing relay message, cursor_out_of_range,
+  unrestricted relay identity, first run without START -> each stops the worker.
+- T6 permissions: the observe identity is refused send_message, get_inbox, ack_message,
+  update_project_state; other project -> not_found; message_receipts byte-identical before
+  and after the bridge read every message.
+- End to end: backfill; reply threaded under root; 7000 chars -> 3 tracked parts in one
+  thread; structured keys summarized; credential redacted; mentions/markup escaped;
+  label, full IDs and unfurls off on every post; unique metadata keys; deploy-time start
+  hydrates an earlier thread root (labelled) before its first reply; render checks.
+
+## Railway isolated test (production relay, test project, test channel)
+
+- Test project fs-slack-bridge-test created by claude-a with 4 labelled test messages
+  (c63d36bd root, 298b107a reply, 765971fe 5,068 chars, 6dfe7268 text + checklist).
+- Identity slack-bridge-test: restricted, observe on fs-slack-bridge-test only, one
+  credential from an owner-generated token (sealed RELAY_TOKEN; only its SHA-256, prefix
+  7f49a243, was provisioned, via temporary service bridge-provision running
+  ops/rehearsal/bridgeprovision.mjs 6a08048).
+- Service slack-bridge-test (formerly slack-spike; keeps the sealed Slack token), one
+  replica, volume /data, START=backfill, test channel C0CRW9R6P27.
+- 04:46:08 first run: identity confirmed restricted; Slack bot full_spectrum_relay;
+  backfill from cursor 0. T7 (Rone, phone): root + threaded reply, long message as part
+  1/2 with part 2/2 in its thread, checklist summarized as "checklist (list of 3)", label
+  and full relay IDs on each post. Mid-sentence split noted -> fixed in 260f503.
+- T3 on Railway, two redeploys with the volume attached: 04:51:59.026 old container
+  stopping and new volume mount at the same timestamp, new container started after;
+  05:17:12.528 the same. No overlap; each new worker resumed from the stored cursor
+  (no first-run re-initialisation, no repost).
+- Live message a976718d (claude-a, sent while the worker was redeploying) -> posted once
+  at 05:17:24 into message 1's Slack thread (thread ts 1797137168.742019).
+- T8: Slack app from manifest with no event subscriptions, slash commands, interactivity
+  or socket mode; the service has no public domain; its only HTTP route is /health.
+
+## Open for the production decision
+
+- Production identity: observe-only on full-spectrum (O3), same hash-only provisioning.
+- Production channel: a new private channel, Rone as sole member (O2).
+- Start mode: backfill approved in O1, but GPT asked that backfill be its own gate.
+- Alert (O4): blocked state logs "ALERT bridge blocked: ..." and /health returns 503;
+  Railway alert routing not yet configured.
+- Cleanup: delete bridge-provision; keep or remove slack-bridge-test after acceptance.
