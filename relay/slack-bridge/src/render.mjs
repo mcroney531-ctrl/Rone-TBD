@@ -14,6 +14,22 @@ const REDACT = [
 export const redact = (s) => REDACT.reduce((t, re) => t.replace(re, "[redacted]"), s);
 export const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+/** Split at a line break, else a space, within the last 20% of each chunk; hard split only if neither exists. */
+export function splitText(t) {
+  const out = [];
+  let rest = t;
+  while (rest.length > CHUNK) {
+    const window = rest.slice(0, CHUNK);
+    let cut = window.lastIndexOf("\n");
+    if (cut < CHUNK * 0.8) cut = window.lastIndexOf(" ");
+    if (cut < CHUNK * 0.8) cut = CHUNK;
+    out.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).replace(/^[ \n]+/, "");
+  }
+  out.push(rest.trimEnd());
+  return out;
+}
+
 function describe(v) {
   if (v === null) return "null";
   if (Array.isArray(v)) return `list of ${v.length}`;
@@ -36,10 +52,8 @@ export function render(msg, role = "message") {
   const isReply = msg.thread_id !== msg.message_id;
   const head = `*${escape(msg.from_agent_id)}* → *${escape(to)}*${isReply ? "  ↳ in thread" : ""}${role === "root" ? "  (earlier thread root, shown for context)" : ""}`;
   const { text, others } = bodyText(msg.body);
-  let main = escape(redact(text || "(no text field)"));
   const summary = others.length ? `\n_Other structured fields (not shown): ${escape(others.join(", "))}_` : "";
-  const parts = [];
-  for (let i = 0; i < Math.max(1, Math.ceil(main.length / CHUNK)); i++) parts.push(main.slice(i * CHUNK, (i + 1) * CHUNK));
+  const parts = splitText(redact(text || "(no text field)")).map(escape); // split raw text, then escape each part
   const ids = `relay message \`${msg.message_id}\` · thread \`${msg.thread_id}\`${msg.reply_to ? ` · reply to \`${msg.reply_to}\`` : ""} · ${msg.created_at}`;
   return parts.map((p, i) => {
     const part = parts.length > 1 ? ` · part ${i + 1}/${parts.length}` : "";

@@ -26,6 +26,17 @@ const check = (ok, label, d) => { console.log(`${ok ? "ok  " : "FAIL"} ${label}$
 const procs = [];
 async function until(fn, ms = 20000, step = 200) { const t = Date.now(); while (Date.now() - t < ms) { const v = await fn(); if (v) return v; await sleep(step); } return null; }
 
+// ---- render unit checks ----
+{
+  const { render, splitText } = await import("../src/render.mjs");
+  const line = "A&B <tag> filler words for the chunk boundary test.\n";
+  const parts = render({ message_id: "m", thread_id: "m", from_agent_id: "a", to_agent_id: "b", body: { text: line.repeat(140) }, created_at: "t" });
+  const bodies = parts.map((p) => p.split("\n").slice(1, -2).join("\n"));
+  check(parts.length === 3 && bodies.every((b) => !/&(?!amp;|lt;|gt;)|&am(?!p;)|&l(?!t;)|&g(?!t;)/.test(b)), "render: no escaped entity split across parts", { parts: parts.length });
+  check(splitText(line.repeat(140)).every((c) => c.endsWith("test.")), "render: parts break at line ends, not mid-sentence");
+  check(splitText("x".repeat(7000)).length === 3, "render: a body with no breaks still splits (hard cut)");
+}
+
 // ---- relay ----
 const admin = new pg.Client({ connectionString: `${PG_URL}/postgres` }); await admin.connect();
 await admin.query(`create database ${DBNAME}`);
