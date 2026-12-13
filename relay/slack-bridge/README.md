@@ -70,7 +70,7 @@ identity or a failed self-check; a store belonging to another project; a first r
 ## Tests
 
 `RELAY_DIR=<built relay> PG_URL=postgresql://user:pass@host:5432 npm test` runs the local
-acceptance suite (52 checks) against a real relay on a scratch database and a fake Slack server: T1 crash
+acceptance suite (56 checks) against a real relay on a scratch database and a fake Slack server: T1 crash
 windows, T2 unclear timeouts, T3 exclusivity (local), T4 outage, T5 stop conditions, T6
 permissions and unchanged receipts, plus backfill, threading, chunking, redaction, 429 and
 earlier-root hydration. T3 on Railway and T7 (phone rendering) run in the deployed test.

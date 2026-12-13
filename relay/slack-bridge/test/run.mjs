@@ -80,6 +80,7 @@ const perm = async (name, args) => (await bridgeRelay.call(name, args)).error;
 check((await perm("send_message", { project_id: P, to_agent_id: "t-peer", body: { text: "x" }, idempotency_key: "b-1" })) === "tool_not_permitted", "T6 bridge identity: send_message refused");
 check((await perm("get_inbox", { project_id: P })) === "tool_not_permitted", "T6 bridge identity: get_inbox refused");
 check((await perm("ack_message", { message_id: m1, state: "acknowledged" })) !== undefined, "T6 bridge identity: ack_message refused", { error: await perm("ack_message", { message_id: m1, state: "acknowledged" }) });
+{ const rErr = await perm("resolve_thread", { thread_id: m1 }); check(rErr === "tool_not_permitted", "T6 bridge identity: resolve_thread refused", { error: rErr }); }
 { const hErr = await perm("publish_handoff", { project_id: P, objective: "must be refused", idempotency_key: "b-h" }); check(hErr === "tool_not_permitted", "T6 bridge identity: publish_handoff refused", { error: hErr }); }
 check((await perm("update_project_state", { project_id: P, expected_version: 1, patch: { phase: "x" } })) === "tool_not_permitted", "T6 bridge identity: update_project_state refused");
 check((await perm("list_events", { project_id: OTHER })) === "not_found", "T6 bridge identity: other project list_events not_found");
@@ -144,6 +145,9 @@ check((await b.exited) === 137 && postsFor(m9).length === 0, "T1a crashed betwee
 b = bridge(envA);
 check(!!(await until(() => meta(A, "blocked"))) && postsFor(m9).length === 0, "T1a restart: unknown outcome, one lookup, not found -> held and blocked, never resent", { blocked: meta(A, "blocked") });
 const hb = await health(envA.PORT); check(hb?.code === 503 && hb.body.status === "blocked", "T1a /health reports blocked (503)");
+await stop(b); b = bridge(envA); await sleep(3000);
+check(alerts().length === 1, "T5 a restart while still blocked posts no second alert (once per blocked episode)", { alerts: alerts().length });
+check(!alerts()[0].text.includes("crash after sending saved"), "T5 the alert carries the stop reason only, no message content");
 check(alerts().length === 1 && alerts()[0].text.includes("<@U0TESTOWNER>") && alerts()[0].text.includes("bridge stopped") && !alerts()[0].metadata.event_payload.key, "T5 one alert posted to the channel, mentioning the operator, not counted as an output");
 await stop(b);
 const held = JSON.parse((await cli(A, "status")).out).held;
