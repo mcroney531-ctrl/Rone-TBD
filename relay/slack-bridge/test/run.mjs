@@ -35,6 +35,11 @@ async function until(fn, ms = 20000, step = 200) { const t = Date.now(); while (
   check(parts.length === 3 && bodies.every((b) => !/&(?!amp;|lt;|gt;)|&am(?!p;)|&l(?!t;)|&g(?!t;)/.test(b)), "render: no escaped entity split across parts", { parts: parts.length });
   check(splitText(line.repeat(140)).every((c) => c.endsWith("test.")), "render: parts break at line ends, not mid-sentence");
   check(splitText("x".repeat(7000)).length === 3, "render: a body with no breaks still splits (hard cut)");
+  const { redact } = await import("../src/render.mjs");
+  const samples = ["xoxb-123456789012-abcdefghijkl", "xapp-1-A0123456789-abcdef", "ghp_" + "a".repeat(36), "github_pat_" + "b".repeat(30), "sk-ant-" + "c".repeat(30), "AKIA" + "ABCDEFGHIJKLMNOP",
+    "postgresql://user:pw@db.internal:5432/x", "Bearer " + "d".repeat(40), "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "AGE-SECRET-KEY-1" + "Q".repeat(40)];
+  check(samples.every((x) => redact(`before ${x} after`) === "before [redacted] after"), "render: each credential pattern redacted (Slack, GitHub, Anthropic/OpenAI, AWS, DB URLs, bearer, private key, age)", { n: samples.length });
+  check(!redact("commit 02bb57b, message f85a0b4993d6696c7e0d81035af15cd6").includes("[redacted]"), "render: ordinary IDs and SHAs are not redacted");
 }
 
 // ---- relay ----
@@ -75,6 +80,7 @@ const perm = async (name, args) => (await bridgeRelay.call(name, args)).error;
 check((await perm("send_message", { project_id: P, to_agent_id: "t-peer", body: { text: "x" }, idempotency_key: "b-1" })) === "tool_not_permitted", "T6 bridge identity: send_message refused");
 check((await perm("get_inbox", { project_id: P })) === "tool_not_permitted", "T6 bridge identity: get_inbox refused");
 check((await perm("ack_message", { message_id: m1, state: "acknowledged" })) !== undefined, "T6 bridge identity: ack_message refused", { error: await perm("ack_message", { message_id: m1, state: "acknowledged" }) });
+{ const hErr = await perm("publish_handoff", { project_id: P, objective: "must be refused", idempotency_key: "b-h" }); check(hErr === "tool_not_permitted", "T6 bridge identity: publish_handoff refused", { error: hErr }); }
 check((await perm("update_project_state", { project_id: P, expected_version: 1, patch: { phase: "x" } })) === "tool_not_permitted", "T6 bridge identity: update_project_state refused");
 check((await perm("list_events", { project_id: OTHER })) === "not_found", "T6 bridge identity: other project list_events not_found");
 check((await perm("get_message", { message_id: om })) === "not_found", "T6 bridge identity: other project message not_found");
@@ -215,10 +221,32 @@ check(fresh.length === 2 && rootPost && !rootPost.thread_ts && rootPost.text.inc
   "Deploy-time start: earlier root hydrated (labelled) then the new reply threaded under it", { posts: fresh.length });
 await stop(b);
 
+// ---- missing thread root stops the worker ----
+const I = tmp(); const envI = baseEnv(I, { START: "now" });
+b = bridge(envI); await until(() => meta(I, "cursor") !== null); await stop(b);
+const oldRoot = await send({ text: "root that will vanish" });
+{ const s2 = new DatabaseSync(join(I, "bridge.db")); s2.prepare("update meta set value = ? where key = 'cursor'").run(String(await maxSeq())); s2.close(); }
+const lateReply = await send({ text: "reply to a vanished root" }, { reply_to: oldRoot, to: "t-sender" });
+await db.query(`delete from message_receipts where message_id = $1`, [oldRoot]); await db.query(`update messages set reply_to = null where reply_to = $1`, [oldRoot]);
+const rootGone = await db.query(`select 1 from messages where message_id = $1 and thread_id = $1`, [oldRoot]);
+await db.query(`delete from messages where message_id = $1`, [oldRoot]).catch(() => {});
+b = bridge(envI);
+check((await until(() => meta(I, "blocked")))?.includes(`${oldRoot} not found`) ?? false, "T5 missing thread root stops the worker (no orphan reply posted)", { blocked: meta(I, "blocked"), reply_posts: postsFor(lateReply).length });
+check(postsFor(lateReply).length === 0, "T5 the orphaned reply was not posted");
+await stop(b);
+
+// ---- dry run: renders history, posts nothing, writes no cursor ----
+const J = tmp(); const before3 = slack.msgs.length;
+b = bridge(baseEnv(J, { DRY_RUN: "1" }));
+const pline = await until(() => (b.log.match(/PREVIEW (\{.*\})/) || [])[1]);
+const pv = pline ? JSON.parse(pline) : {};
+check(pv.messages > 0 && pv.redaction_hits >= 1 && slack.msgs.length === before3 && meta(J, "cursor") === null, "Dry run: full history rendered, redaction hit reported, nothing posted, no cursor written", pv);
+await stop(b);
+
 // ---- cleanup ----
 for (const p of procs) if (p.exitCode === null) p.kill("SIGTERM");
 await slack.stop(); await db.end(); await sleep(500);
 await admin.query(`drop database ${DBNAME} with (force)`); await admin.end();
-for (const d of [A, B, C, D2, E, F, G, H]) rmSync(d, { recursive: true, force: true });
+for (const d of [A, B, C, D2, E, F, G, H, I, J]) rmSync(d, { recursive: true, force: true });
 console.log(`\n${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);

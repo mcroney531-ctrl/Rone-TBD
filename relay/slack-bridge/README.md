@@ -19,6 +19,7 @@ working when Slack or the bridge is down. Slack is a lossy view; the relay is au
 | `STORE_DIR` | Volume mount for the SQLite store and the worker lock (default `/data`) |
 | `POLL_MS` | Default 5000 |
 | `ALERT_MENTION` | Optional Slack user ID (e.g. `U0123ABCD`) mentioned in the stop alert |
+| `DRY_RUN` | `1`: render the project's full history and log `PREVIEW {...}` statistics (counts, chunking, redaction hits, flagged IDs). Posts nothing, writes no cursor, logs no content |
 | `VERIFY_ON_START` | `1`: after catching up, compare every relay message against Slack and log `VERIFY {...}` |
 
 Run as **one replica** with a volume at `STORE_DIR`. The worker holds an exclusive lock on
@@ -69,7 +70,7 @@ identity or a failed self-check; a store belonging to another project; a first r
 ## Tests
 
 `RELAY_DIR=<built relay> PG_URL=postgresql://user:pass@host:5432 npm test` runs the local
-acceptance suite (46 checks) against a real relay on a scratch database and a fake Slack server: T1 crash
+acceptance suite (52 checks) against a real relay on a scratch database and a fake Slack server: T1 crash
 windows, T2 unclear timeouts, T3 exclusivity (local), T4 outage, T5 stop conditions, T6
 permissions and unchanged receipts, plus backfill, threading, chunking, redaction, 429 and
 earlier-root hydration. T3 on Railway and T7 (phone rendering) run in the deployed test.

@@ -12,6 +12,7 @@ const REDACT = [
   /AGE-SECRET-KEY-1[0-9A-Z]{20,}/g,
 ];
 export const redact = (s) => REDACT.reduce((t, re) => t.replace(re, "[redacted]"), s);
+export const redactionHits = (s) => REDACT.reduce((n, re) => n + (s.match(re)?.length ?? 0), 0);
 export const escape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 /** Split at a line break, else a space, within the last 20% of each chunk; hard split only if neither exists. */

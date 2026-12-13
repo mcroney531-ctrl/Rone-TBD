@@ -5,7 +5,7 @@
 // thread roots, Slack auth/config errors, unknown delivery outcomes not found by one lookup.
 import http from "node:http";
 import { openStore, acquireLock } from "./store.mjs";
-import { render } from "./render.mjs";
+import { render, bodyText, redactionHits } from "./render.mjs";
 import { slackClient } from "./slack.mjs";
 import { relayClient } from "./relay.mjs";
 
@@ -167,6 +167,7 @@ async function startup() {
   if (inbox.ok || state.ok || foreign.ok || inbox.error !== "tool_not_permitted" || state.error !== "tool_not_permitted" || foreign.error !== "not_found" || !ctx.ok) {
     block("self-check failed: the relay identity is not observe-only on this project"); return;
   }
+  if (env.DRY_RUN === "1") { await preview(); status = "dry-run"; return; }
   if (store.get("project") && store.get("project") !== PROJECT) { block(`store belongs to project ${store.get("project")}, configured ${PROJECT}`); return; }
   if (store.get("cursor") === null) {
     const mode = env.START;
@@ -178,6 +179,27 @@ async function startup() {
   }
   for (const o of store.outputsInState("sending")) await resolveUnknown(o, o.thread_ts, "restart while sending"); // deferred ones retry in tick
   if (store.outputsInState("held").length) block(`${store.outputsInState("held").length} held output(s) await operator resolution`);
+}
+
+// Dry run (posting disabled): render the project's full history and log statistics only.
+// Never posts, never writes the store, never logs message content.
+async function preview() {
+  let since = 0, messages = 0, outputs = 0, chunked = 0, structured = 0, hits = 0, maxLen = 0; const flagged = [];
+  for (;;) {
+    const p = await relay.call("list_events", { project_id: PROJECT, since_seq: since, limit: 500, cursor_domain: "project" });
+    if (!p.ok) throw new Error(`list_events: ${p.error}`);
+    if (!p.data.events.length) break;
+    for (const e of p.data.events) {
+      if (e.kind !== "message.sent") continue;
+      const r = await relay.call("get_message", { message_id: e.payload.message_id });
+      if (!r.ok) { flagged.push(`${e.payload.message_id}:${r.error}`); continue; }
+      const parts = render(r.data); const { text, others } = bodyText(r.data.body); const h = redactionHits(text);
+      messages++; outputs += parts.length; if (parts.length > 1) chunked++; if (others.length) structured++;
+      hits += h; if (h) flagged.push(`${r.data.message_id}:redactions=${h}`); maxLen = Math.max(maxLen, ...parts.map((x) => x.length));
+    }
+    since = p.data.events.at(-1).seq;
+  }
+  log(`PREVIEW ${JSON.stringify({ project: PROJECT, last_seq: since, messages, outputs, chunked_messages: chunked, structured_messages: structured, redaction_hits: hits, max_post_chars: maxLen, flagged })}`);
 }
 
 // Machine comparison: relay messages up to the cursor vs relay_output keys in Slack.
@@ -209,6 +231,7 @@ async function verify() {
 
 let backoff = 1000;
 try { await startup(); } catch (e) { log(`startup error: ${e.message}`); }
+if (status === "dry-run") { log("dry run complete; posting disabled, idling"); for (;;) await sleep(3600000); }
 if (env.VERIFY_ON_START === "1" && !blocked()) {
   // Catch up first, then compare.
   try { for (let i = 0; i < 100; i++) { const before = store.cursor(); await tick(); if (blocked() || store.cursor() === before) break; } await verify(); }
