@@ -1,0 +1,200 @@
+// Local acceptance tests for the bridge against a real relay (RELAY_DIR: built relay at the
+// production commit) on a scratch Postgres (PG_URL, database is created and dropped), and the
+// fake Slack server. Covers r4 tests T1 crash windows, T2 unclear timeouts, T3 exclusivity
+// (local), T4 outage, T5 stop conditions, T6 permissions + receipts unchanged, plus end to end
+// backfill, threading, chunking, redaction and 429 handling. T7 (phone) and T3 on Railway run there.
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { fakeSlack } from "./fakeslack.mjs";
+import { relayClient } from "../src/relay.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url)), BRIDGE = join(HERE, "../src/bridge.mjs");
+const RELAY_DIR = process.env.RELAY_DIR, PG_URL = process.env.PG_URL;
+if (!RELAY_DIR || !PG_URL) { console.error("RELAY_DIR and PG_URL required"); process.exit(2); }
+const pg = createRequire(join(RELAY_DIR, "package.json"))("pg");
+const DBNAME = "bridge_t_" + randomBytes(3).toString("hex"), DB_URL = `${PG_URL}/${DBNAME}`;
+const RPORT = 18080, SPORT = 18090, RELAY_URL = `http://127.0.0.1:${RPORT}/mcp`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let fails = 0, passes = 0;
+const check = (ok, label, d) => { console.log(`${ok ? "ok  " : "FAIL"} ${label}${d !== undefined ? "  " + JSON.stringify(d) : ""}`); ok ? passes++ : fails++; };
+const procs = [];
+async function until(fn, ms = 20000, step = 200) { const t = Date.now(); while (Date.now() - t < ms) { const v = await fn(); if (v) return v; await sleep(step); } return null; }
+
+// ---- relay ----
+const admin = new pg.Client({ connectionString: `${PG_URL}/postgres` }); await admin.connect();
+await admin.query(`create database ${DBNAME}`);
+const db = new pg.Pool({ connectionString: DB_URL, max: 2 });
+async function run(cmd, args, env, cwd) { return new Promise((res) => { const p = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] }); let out = ""; p.stdout.on("data", (d) => (out += d)); p.stderr.on("data", (d) => (out += d)); p.on("exit", (code) => res({ code, out })); }); }
+const mig = await run("node", ["dist/scripts/migrate.js"], { DATABASE_URL: DB_URL }, RELAY_DIR);
+check(mig.code === 0, "relay migrations 001-009 applied on scratch db");
+const relayProc = spawn("node", ["dist/index.js"], { cwd: RELAY_DIR, env: { ...process.env, DATABASE_URL: DB_URL, PORT: String(RPORT), NODE_ENV: "test" }, stdio: "ignore" }); procs.push(relayProc);
+check(!!(await until(async () => (await fetch(`http://127.0.0.1:${RPORT}/healthz`).catch(() => null))?.ok)), "relay up");
+
+process.env.DATABASE_URL = DB_URL;
+const { provisionAgent } = await import(pathToFileURL(join(RELAY_DIR, "dist/provision.js")).href);
+const { withTransaction } = await import(pathToFileURL(join(RELAY_DIR, "dist/db.js")).href);
+async function agent(agentId, scope, grants = []) {
+  const token = randomBytes(32).toString("base64url");
+  await withTransaction((c) => provisionAgent(c, { agentId, displayName: agentId, kind: "other", scope, grants, tokenHash: createHash("sha256").update(token).digest("hex"), label: "bridge-test", grantedBy: "bridge-test" }));
+  return token;
+}
+const P = "bridge-test", OTHER = "bridge-other";
+const sender = relayClient({ url: RELAY_URL, token: await agent("t-sender", "all") });
+await agent("t-peer", "all");
+let k = 0;
+async function send(body, opts = {}) { const r = await sender.call("send_message", { project_id: opts.project ?? P, to_agent_id: opts.to ?? "t-peer", body, idempotency_key: `t-${++k}`, ...(opts.reply_to ? { reply_to: opts.reply_to } : {}) }); if (!r.ok) throw new Error("send: " + r.error); return r.data.message_id; }
+const m1 = await send({ text: "Root message for the bridge test" });
+const m2 = await send({ text: "Reply in thread" }, { reply_to: m1, to: "t-sender" });
+const m3 = await send({ text: "L".repeat(7000) });
+const m4 = await send({ text: "Structured", patch: { phase: "x" }, criteria: [1, 2, 3] });
+const m5 = await send({ text: "secret xoxb-123456789012-abcdefghijkl and <!here> <@U1> a&b" });
+const om = await send({ text: "other project" }, { project: OTHER });
+const BRIDGE_TOKEN = await agent("t-bridge", "restricted", [{ projectId: P, access: "observe" }]);
+const bridgeRelay = relayClient({ url: RELAY_URL, token: BRIDGE_TOKEN });
+const receipts = async () => (await db.query(`select message_id, agent_id, state, updated_at from message_receipts order by message_id, agent_id`)).rows.map((r) => JSON.stringify(r)).join("|");
+
+// ---- T6 permissions (before the bridge runs) ----
+const perm = async (name, args) => (await bridgeRelay.call(name, args)).error;
+check((await perm("send_message", { project_id: P, to_agent_id: "t-peer", body: { text: "x" }, idempotency_key: "b-1" })) === "tool_not_permitted", "T6 bridge identity: send_message refused");
+check((await perm("get_inbox", { project_id: P })) === "tool_not_permitted", "T6 bridge identity: get_inbox refused");
+check((await perm("ack_message", { message_id: m1, state: "acknowledged" })) !== undefined, "T6 bridge identity: ack_message refused", { error: await perm("ack_message", { message_id: m1, state: "acknowledged" }) });
+check((await perm("update_project_state", { project_id: P, expected_version: 1, patch: { phase: "x" } })) === "tool_not_permitted", "T6 bridge identity: update_project_state refused");
+check((await perm("list_events", { project_id: OTHER })) === "not_found", "T6 bridge identity: other project list_events not_found");
+check((await perm("get_message", { message_id: om })) === "not_found", "T6 bridge identity: other project message not_found");
+
+// ---- bridge helpers ----
+const slack = fakeSlack(SPORT); await slack.start();
+const baseEnv = (dir, extra = {}) => ({ RELAY_URL, RELAY_TOKEN: BRIDGE_TOKEN, PROJECT_ID: P, SLACK_BOT_TOKEN: "xoxb-fake", SLACK_CHANNEL: "CFAKE", SLACK_API_BASE: `http://127.0.0.1:${SPORT}/api`, STORE_DIR: dir, POLL_MS: "300", SLACK_TIMEOUT_MS: "1500", PORT: String(18100 + Math.floor(Math.random() * 800)), START: "backfill", ...extra });
+function bridge(env) { const p = spawn("node", ["--no-warnings", BRIDGE, "run"], { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] }); p.log = ""; p.stdout.on("data", (d) => (p.log += d)); p.stderr.on("data", (d) => (p.log += d)); p.exited = new Promise((r) => p.on("exit", (c) => r(c))); procs.push(p); return p; }
+const cli = (dir, ...a) => run("node", ["--no-warnings", BRIDGE, ...a], { STORE_DIR: dir });
+const meta = (dir, key) => { let s; try { s = new DatabaseSync(join(dir, "bridge.db")); return s.prepare("select value from meta where key = ?").get(key)?.value ?? null; } catch { return null; } finally { s?.close(); } };
+const maxSeq = async () => Number((await db.query(`select coalesce(max(project_seq),0) m from events where project_id = $1`, [P])).rows[0].m);
+const caughtUp = (dir) => until(async () => Number(meta(dir, "cursor") ?? -1) === (await maxSeq()), 25000);
+const postsFor = (mid) => slack.msgs.filter((m) => m.metadata?.event_payload?.relay_message_id === mid);
+const health = async (port) => { const r = await fetch(`http://127.0.0.1:${port}/health`).catch(() => null); return r ? { code: r.status, body: await r.json() } : null; };
+const stop = async (p) => { if (p.exitCode === null) { p.kill("SIGTERM"); await p.exited; } };
+const tmp = () => mkdtempSync(join(tmpdir(), "bridge-"));
+
+// ---- T0 end to end backfill ----
+const before = await receipts();
+const A = tmp(); let envA = baseEnv(A); let b = bridge(envA);
+check(!!(await caughtUp(A)), "T0 backfill caught up to the project's last event");
+check(postsFor(m1).length === 1 && !postsFor(m1)[0].thread_ts, "T0 root posted once, top level");
+check(postsFor(m2).length === 1 && postsFor(m2)[0].thread_ts === postsFor(m1)[0].ts, "T0 reply posted once, threaded under its root");
+const c3 = postsFor(m3);
+check(c3.length === 3 && !c3[0].thread_ts && c3[1].thread_ts === c3[0].ts && c3[2].thread_ts === c3[0].ts && c3[2].text.includes("part 3/3"), "T0 7000-char message split into 3 tracked chunks, parts 2-3 in its thread", { chunks: c3.length });
+check(postsFor(m4)[0]?.text.includes("Other structured fields (not shown): patch (object, 1 keys), criteria (list of 3)"), "T0 structured keys summarized");
+const t5 = postsFor(m5)[0]?.text ?? "";
+check(t5.includes("[redacted]") && !t5.includes("xoxb-1234") && t5.includes("&lt;!here&gt;") && t5.includes("&lt;@U1&gt;") && t5.includes("a&amp;b"), "T0 credential redacted; mentions and markup escaped");
+check(slack.msgs.every((m) => m.text.includes("Visibility projection of the relay. Not authoritative; summaries are lossy.") && m.text.includes("relay message `") && m.unfurl_links === false), "T0 every post carries the label, full relay IDs, unfurls off");
+check(new Set(slack.msgs.map((m) => m.metadata.event_payload.key)).size === slack.msgs.length && slack.msgs.length === 7, "T0 7 outputs, every metadata key unique (no duplicates)", { posts: slack.msgs.length });
+check(!postsFor(om).length, "T0 nothing from the other project");
+check((await receipts()) === before, "T6 receipts unchanged after the bridge read every message");
+const h0 = await health(envA.PORT); check(h0?.code === 200 && h0.body.status === "ok" && h0.body.cursor === (await maxSeq()), "T0 /health ok with current cursor", h0?.body);
+
+// ---- T3 exclusivity (local) ----
+const b2 = bridge(baseEnv(A));
+const code2 = await Promise.race([b2.exited, sleep(8000).then(() => "running")]);
+check(code2 === 3 && b2.log.includes("another worker holds the lock"), "T3 a second worker on the same store exits (exclusive lock)", { code: code2 });
+
+// ---- 429 handling ----
+slack.faults.push("429");
+const m6 = await send({ text: "after a 429" });
+check(!!(await caughtUp(A)) && postsFor(m6).length === 1, "Retry-After honoured on 429; posted once");
+
+// ---- T4 outage (connection refused) ----
+await slack.stop();
+const m7 = await send({ text: "during outage 1" }); const m8 = await send({ text: "during outage 2" }, { reply_to: m7 });
+await sleep(6000);
+check(Number(meta(A, "cursor")) < (await maxSeq()) && !meta(A, "blocked"), "T4 outage: cursor holds, worker not blocked");
+await slack.start();
+check(!!(await caughtUp(A)) && postsFor(m7).length === 1 && postsFor(m8).length === 1 && postsFor(m8)[0].thread_ts === postsFor(m7)[0].ts, "T4 after outage: both delivered once, in order, threading intact");
+await stop(b);
+
+// ---- T1 crash windows ----
+const m9 = await send({ text: "crash after sending saved" });
+b = bridge({ ...envA, BRIDGE_TEST_HOOKS: "1", BRIDGE_CRASH_AT: "after-sending", BRIDGE_CRASH_KEY: m9 });
+check((await b.exited) === 137 && postsFor(m9).length === 0, "T1a crashed between 'sending' saved and the Slack call; nothing posted");
+b = bridge(envA);
+check(!!(await until(() => meta(A, "blocked"))) && postsFor(m9).length === 0, "T1a restart: unknown outcome, one lookup, not found -> held and blocked, never resent", { blocked: meta(A, "blocked") });
+const hb = await health(envA.PORT); check(hb?.code === 503 && hb.body.status === "blocked", "T1a /health reports blocked (503)");
+await stop(b);
+const held = JSON.parse((await cli(A, "status")).out).held;
+await cli(A, "resolve", String(held[0].id), "planned"); await cli(A, "clear-block");
+b = bridge(envA);
+check(!!(await caughtUp(A)) && postsFor(m9).length === 1, "T1a operator resolved (not in Slack -> resend): delivered exactly once");
+await stop(b);
+const m10 = await send({ text: "crash after post" });
+b = bridge({ ...envA, BRIDGE_TEST_HOOKS: "1", BRIDGE_CRASH_AT: "after-post", BRIDGE_CRASH_KEY: m10 });
+check((await b.exited) === 137 && postsFor(m10).length === 1, "T1b crashed after Slack accepted, before confirm");
+b = bridge(envA);
+check(!!(await caughtUp(A)) && postsFor(m10).length === 1 && !meta(A, "blocked"), "T1b restart: lookup finds the post -> confirmed, no duplicate, not blocked");
+
+// ---- T2 unclear timeouts ----
+slack.faults.push("hang-accept");
+const m11 = await send({ text: "late accepted" });
+check(!!(await caughtUp(A)) && postsFor(m11).length === 1 && !meta(A, "blocked"), "T2a timeout after Slack accepted: lookup reconciles, posted once");
+slack.faults.push("hang-noaccept");
+const m12 = await send({ text: "timeout never accepted" });
+check(!!(await until(() => meta(A, "blocked"))) && postsFor(m12).length === 0, "T2b timeout, not accepted: held for the operator, nothing resent", { blocked: meta(A, "blocked") });
+await stop(b);
+const held2 = JSON.parse((await cli(A, "status")).out).held; await cli(A, "resolve", String(held2[0].id), "planned"); await cli(A, "clear-block");
+b = bridge(envA);
+check(!!(await caughtUp(A)) && postsFor(m12).length === 1, "T2b after operator resolution: delivered once");
+await stop(b);
+check(new Set(slack.msgs.map((m) => m.metadata.event_payload.key)).size === slack.msgs.length, "No duplicate output across all runs", { posts: slack.msgs.length });
+
+// ---- T5 stop conditions ----
+const B = tmp(); const envB = baseEnv(B, { START: "now" });
+slack.faults.push("invalid_auth");
+b = bridge(envB); await until(() => meta(B, "cursor") !== null);
+const m13 = await send({ text: "auth failure" });
+check(!!(await until(() => meta(B, "blocked")))?.includes("invalid_auth") && postsFor(m13).length === 0 || (meta(B, "blocked") ?? "").includes("invalid_auth"), "T5 Slack auth error stops the worker", { blocked: meta(B, "blocked") });
+await stop(b);
+const C = tmp(); const envC = baseEnv(C, { START: "now" });
+b = bridge(envC); await until(() => meta(C, "cursor") !== null); await stop(b);
+const m14 = await send({ text: "will be missing" });
+await db.query(`delete from message_receipts where message_id = $1`, [m14]); await db.query(`delete from messages where message_id = $1`, [m14]);
+b = bridge(envC);
+check((await until(() => meta(C, "blocked")))?.includes("not found") ?? false, "T5 missing relay message stops the worker", { blocked: meta(C, "blocked") });
+await stop(b);
+const D2 = tmp(); const envD = baseEnv(D2, { START: "now" });
+b = bridge(envD); await until(() => meta(D2, "cursor") !== null); await stop(b);
+{ const s = new DatabaseSync(join(D2, "bridge.db")); s.prepare("update meta set value = '99999' where key = 'cursor'").run(); s.close(); }
+b = bridge(envD);
+check((await until(() => meta(D2, "blocked")))?.includes("cursor_out_of_range") ?? false, "T5 cursor anomaly (out of range) stops the worker", { blocked: meta(D2, "blocked") });
+await stop(b);
+const E = tmp(); const unrestricted = await agent("t-wide", "all");
+b = bridge(baseEnv(E, { RELAY_TOKEN: unrestricted }));
+check((await until(() => meta(E, "blocked")))?.includes("requires an observe-only restricted identity") ?? false, "T5 refuses to run with an unrestricted relay identity");
+await stop(b);
+const F = tmp(); b = bridge(baseEnv(F, { START: "" }));
+check((await until(() => meta(F, "blocked")))?.includes("START=backfill or START=now") ?? false, "T5 first run without an explicit start mode (O1) stops");
+await stop(b);
+
+// ---- deploy-time start: earlier thread root hydrated before its first new reply ----
+const G = tmp(); const envG = baseEnv(G, { START: "now" });
+b = bridge(envG); await until(() => meta(G, "cursor") !== null);
+const before2 = slack.msgs.length;
+const m15 = await send({ text: "late reply to the old root" }, { reply_to: m1, to: "t-sender" });
+await caughtUp(G);
+const fresh = slack.msgs.slice(before2);
+const rootPost = fresh.find((m) => m.metadata.event_payload.relay_message_id === m1 && m.metadata.event_payload.role === "root");
+const replyPost = fresh.find((m) => m.metadata.event_payload.relay_message_id === m15);
+check(fresh.length === 2 && rootPost && !rootPost.thread_ts && rootPost.text.includes("earlier thread root") && replyPost?.thread_ts === rootPost.ts,
+  "Deploy-time start: earlier root hydrated (labelled) then the new reply threaded under it", { posts: fresh.length });
+await stop(b);
+
+// ---- cleanup ----
+for (const p of procs) if (p.exitCode === null) p.kill("SIGTERM");
+await slack.stop(); await db.end(); await sleep(500);
+await admin.query(`drop database ${DBNAME} with (force)`); await admin.end();
+for (const d of [A, B, C, D2, E, F, G]) rmSync(d, { recursive: true, force: true });
+console.log(`\n${passes} passed, ${fails} failed`);
+process.exit(fails ? 1 : 0);

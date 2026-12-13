@@ -1,0 +1,16 @@
+{
+  "name": "relay-slack-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "One-way, observational relay -> Slack visibility bridge (pilot #2, plan r4)",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node src/bridge.mjs run",
+    "status": "node src/bridge.mjs status",
+    "test": "node test/run.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0"
+  }
+}
