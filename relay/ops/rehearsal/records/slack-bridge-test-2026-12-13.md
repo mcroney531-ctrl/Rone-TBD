@@ -84,3 +84,12 @@ alert posted in the channel, and VERIFY_ON_START. Local suite 46/46 on this comm
   the mention, not counted as an output.
 - T3, third redeploy: old container stopping 05:32:52.548, new volume mount 05:32:53.551.
 - T8: service slack-bridge-test has no service or custom domains (list-domains empty).
+- T7 on the final commit (owner, phone, 14:21 UTC): message a269c4d9 (about 4,500 chars)
+  rendered as part 1/2 ending at line 31 and part 2/2 in its thread starting at line 32 (clean
+  line-boundary split); "A & B < C > D" displayed correctly across the split.
+- T8 (owner-supplied app manifest, current): bot scopes exactly chat:write and groups:history;
+  no event_subscriptions, interactivity or slash_commands sections; socket_mode_enabled false;
+  is_mcp_enabled false; org_deploy_enabled false; token rotation off. Combined with no domain
+  on the service and /health as its only route: no inbound surface.
+
+All eight r4 tests now have evidence on the final commit 72ac4b9.
