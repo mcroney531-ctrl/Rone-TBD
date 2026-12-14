@@ -127,7 +127,9 @@ tool_not_permitted; nonexistent project → not_found; own project → ok, which
 maps to the Nautilus identity); PREVIEW as expected (0 messages unless something was sent on
 `nautilus`), redaction_hits 0, slack_control_sequences 0; nothing posted and no cursor written. The
 existing `slack-bridge` keeps the same deployment, stays healthy, with no new errors.
-Then `nautilus-provision` is deleted: Rone stages exactly that deletion, I verify it, I apply it.
+Before `nautilus-provision` is deleted, zero active `authz-probe` credentials are confirmed for
+`slack-bridge-nautilus`. If a probe run was interrupted, `authzprobe.mjs` with PROBE_CLEANUP=1 revokes any
+residue first. Then Rone stages exactly that deletion, I verify it, and I apply it.
 Rollback: delete the service and its volume.
 
 ### G5 — Go-live (approval B)
@@ -241,3 +243,20 @@ Open: the connector holds write permission; GPT operates read-only by its own ru
 enforced (Cockpit finding: repo access should be scoped by the system).
 Probe branch deletion from this session was refused by the git proxy (HTTP 403); left for Rone to
 delete in GitHub. Harmless: one text file, not on main.
+
+## r2.1 — script corrections after GPT's focused review (plan, Appendix A, architecture, schedule unchanged)
+GPT read all four scripts at 92698e7 (source-verified) and accepted the separate probe credential.
+- **F1** `bridgeprovision.mjs`: the supplied hash must end up as the intended agent's only active
+  credential. A hash that belongs to another agent, or is revoked, or an agent that already holds a
+  different active credential, is refused before any change. The printed prefix is read from the database.
+- **F2** `projectgrant.mjs`: the grant set must equal the approved baseline before any change
+  ({full-spectrum: participate} for grant, plus nautilus for revoke) and the approved target after;
+  anything else is refused with nothing changed.
+- **F3** `projectgrant.mjs`: success is reported only after COMMIT and a re-read on a fresh connection.
+  A failed or ambiguous commit exits 1 and reports the persisted state (persisted / nothing persisted /
+  unexpected), with "reconcile before any retry".
+- Interrupted probe: `authzprobe.mjs` refuses to run while an active probe credential exists, and
+  PROBE_CLEANUP=1 revokes residue without relay calls. The check is mandatory before deleting the provisioning service.
+- Regression: `test/onboarding.test.mjs` (local only; refuses a non-local database): 18/18 pass on
+  02bb57b. The same tests against the 92698e7 scripts fail, including every F1, F2 and F3 case
+  (implementation-reported). F3 is tested by injecting a COMMIT failure through a deferred constraint trigger.

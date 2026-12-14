@@ -3,6 +3,8 @@
 // stored only as its SHA-256 hash, never printed, revoked before exit (also on failure).
 // Authorization is per agent, so this exercises exactly the grants the bridge's own credential gets.
 // Env: DATABASE_URL, RELAY_URL (production /mcp). Runs from the relay directory (uses dist/db.js).
+// PROBE_CLEANUP=1: recovery after an interrupted run (process killed, database lost): revokes every
+// active 'authz-probe' credential of this agent, makes no relay calls, and reports what remains.
 import { randomBytes, createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -16,8 +18,16 @@ async function call(c, name, args) {
   let p; try { p = JSON.parse(t); } catch { p = { error: t }; }
   return r.isError ? { ok: false, error: p.error ?? t } : { ok: true };
 }
+if (process.env.PROBE_CLEANUP === "1") {
+  const r = await pool.query(`update agent_credentials set revoked_at = now() where agent_id = $1 and label = 'authz-probe' and revoked_at is null`, [AGENT]);
+  const s = await one(`select count(*) filter (where revoked_at is null)::int active, count(*) filter (where label = 'authz-probe' and revoked_at is null)::int probe_live from agent_credentials where agent_id = $1`, [AGENT]);
+  check(s.probe_live === 0, `cleanup: revoked ${r.rowCount} probe credential(s); none active`, s);
+  console.log(`REH ${fails ? "FAIL" : "DONE ok"} cleanup`); await pool.end(); process.exit(fails ? 1 : 0);
+}
 const a = await one(`select scope, (select json_agg(json_build_object('project', project_id, 'access', access)) from agent_project_access where agent_id = $1) grants,
   (select count(*) from agent_credentials where agent_id = $1 and revoked_at is null)::int active from agents where agent_id = $1`, [AGENT]);
+const residue = (await one(`select count(*)::int n from agent_credentials where agent_id = $1 and label = 'authz-probe' and revoked_at is null`, [AGENT])).n;
+check(residue === 0, "no active probe credential left from an earlier run (else run PROBE_CLEANUP=1)", { residue });
 const pre = a?.scope === "restricted" && a.active === 1 && a.grants?.length === 1 && a.grants[0].project === OWN && a.grants[0].access === "observe";
 check(pre, "precondition: restricted, one grant (nautilus observe), one active credential", a);
 for (const p of FOREIGN) check(!!(await one(`select 1 x from projects where project_id = $1`, [p])), `foreign project ${p} exists (a real target)`);
