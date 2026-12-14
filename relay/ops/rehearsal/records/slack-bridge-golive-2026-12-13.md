@@ -27,7 +27,9 @@ all full-spectrum history including thread roots, plus ongoing messages, into th
 - (g) Test resources: 23:43:44 slack-bridge-test credential revoked (1) and its grant removed
   (1) by temporary service bridge-retire (ops/rehearsal/bridgeretire.mjs, sha256
   679d46a69efb2838); active restricted credentials now only slack-bridge (1). Services
-  slack-bridge-test and bridge-retire: deletion pending owner staging.
+  slack-bridge-test and bridge-retire deleted 2026-12-14 ~00:01 (owner staged exactly those two;
+  applied with accept-deploy). Services now: relay, Postgres, relay-backup, relay-backup-manual,
+  slack-bridge. Nothing staged.
 - (c) threading/order/chunking and (e) live message + reply on mobile: pending Rone's phone
   check.
 
