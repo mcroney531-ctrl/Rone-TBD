@@ -30,8 +30,9 @@ all full-spectrum history including thread roots, plus ongoing messages, into th
   slack-bridge-test and bridge-retire deleted 2026-12-14 ~00:01 (owner staged exactly those two;
   applied with accept-deploy). Services now: relay, Postgres, relay-backup, relay-backup-manual,
   slack-bridge. Nothing staged.
-- (c) threading/order/chunking and (e) live message + reply on mobile: pending Rone's phone
-  check.
+- (e) live message on mobile (owner, phone): claude-a's go-live post 30f05033 shown in the pilot #2
+  thread of "full spectrum" as "claude-a → chatgpt ↳ in thread", readable, label present.
+- (c) threading/order/chunking in the backfilled history: owner to confirm with acceptance.
 
 ## Live delivery and items Claude A listed as not stated (seq 158)
 - Live: claude-a's go-live evidence 30f05033 (seq 158, the first message after the preview
