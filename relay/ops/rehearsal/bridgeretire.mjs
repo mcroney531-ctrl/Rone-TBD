@@ -3,7 +3,7 @@
 import pg from "pg";
 const { AGENT_ID } = process.env;
 const log = (...a) => console.log("REH", ...a);
-if (!AGENT_ID || AGENT_ID === "slack-bridge" || !/^slack-bridge-test$/.test(AGENT_ID)) { log("FAIL refusing: only slack-bridge-test may be retired here"); process.exit(1); }
+if (!AGENT_ID || AGENT_ID === "slack-bridge" || !/^slack-bridge-(test|nautilus)$/.test(AGENT_ID)) { log("FAIL refusing: only slack-bridge-test or slack-bridge-nautilus may be retired here"); process.exit(1); }
 const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); await c.connect();
 await c.query("begin");
 const rev = await c.query(`update agent_credentials set revoked_at = now() where agent_id = $1 and revoked_at is null`, [AGENT_ID]);
