@@ -17,7 +17,7 @@ const grantsOf = async (c) => canon(Object.fromEntries((await c.query(
 const fresh = async () => { const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); await c.connect(); return c; };
 
 const c = await fresh();
-let before, committing = false;
+let before, committing = false, committed = false;
 try {
   await c.query("begin");
   const a = (await c.query(`select scope from agents where agent_id = $1 for update`, [AGENT])).rows[0];
@@ -31,9 +31,10 @@ try {
   if (inTx !== canon(EXPECT_AFTER)) throw new Error(`unexpected result in transaction: ${inTx}; rolled back`);
   committing = true;
   await c.query("commit");
+  committed = true; // COMMIT acknowledged by the server
 } catch (e) {
   if (!committing) { await c.query("rollback").catch(() => {}); log("FAIL", e.message); await c.end().catch(() => {}); process.exit(1); }
-  // COMMIT itself failed: the outcome may be unknown. Do not retry; report the persisted state.
+  // COMMIT failed or its acknowledgment was lost: the outcome is unknown. Never success; report the persisted state.
   log("FAIL commit error:", e.message);
 }
 await c.end().catch(() => {});
@@ -41,7 +42,7 @@ await c.end().catch(() => {});
 let persisted;
 try { const v = await fresh(); persisted = await grantsOf(v); await v.end(); }
 catch (e) { log(`FAIL outcome unknown: cannot re-read state (${e.message}). Reconcile by reading the grant set before any retry.`); process.exit(1); }
-const ok = committing && persisted === canon(EXPECT_AFTER);
+const ok = committed && persisted === canon(EXPECT_AFTER);
 if (ok) { log(`${ACTION} ${AGENT} ${PROJECT} ${ACCESS}: before=${before} after=${persisted} scope=restricted`); log("DONE ok"); process.exit(0); }
 const state = persisted === canon(EXPECT_AFTER) ? "the change IS persisted" : persisted === before ? "nothing was persisted" : "UNEXPECTED state";
 log(`FAIL persisted=${persisted} (${state}). Reconcile before any retry.`); process.exit(1);

@@ -260,3 +260,11 @@ GPT read all four scripts at 92698e7 (source-verified) and accepted the separate
 - Regression: `test/onboarding.test.mjs` (local only; refuses a non-local database): 18/18 pass on
   02bb57b. The same tests against the 92698e7 scripts fail, including every F1, F2 and F3 case
   (implementation-reported). F3 is tested by injecting a COMMIT failure through a deferred constraint trigger.
+
+## r2.2 — F3 acknowledgment (GPT narrow re-review of 5156cfc: F1, F2 and probe recovery resolved; F3 partial)
+`projectgrant.mjs` now sets `committed` only after COMMIT returns. Success requires `committed`
+and the expected persisted state. A COMMIT that lands but whose acknowledgment is lost exits 1,
+reports "the change IS persisted", and asks for reconciliation, with no `DONE ok`.
+New regression F3b (a test-only preload lets the real COMMIT run and then raises a connection error):
+19/19 pass. Against the 5156cfc projectgrant, F3b fails with `DONE ok`, reproducing the finding
+(implementation-reported).

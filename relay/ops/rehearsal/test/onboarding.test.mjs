@@ -2,7 +2,7 @@
 // Never run against production. Env: PG_ADMIN (local Postgres admin URL), RELAY_DIR (a built relay
 // checkout with dist/ and node_modules, e.g. at 02bb57b). Creates and drops its own database.
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, mkdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import pg from "pg";
 const { PG_ADMIN, RELAY_DIR } = process.env;
@@ -51,6 +51,16 @@ try {
   t(r.code === 1 && /FAIL commit error/.test(r.out) && /nothing was persisted/.test(r.out) && (await grants("chatgpt")) === '["full-spectrum:participate"]',
     "F3: injected COMMIT failure -> exit 1, persisted state reported (nothing persisted)", r.out.trim().split("\n").pop());
   await q(`drop trigger onb_fail on agent_project_access`); await q(`drop function onb_fail()`);
+  // F3b: COMMIT lands but its acknowledgment is lost (test-only preload: the real COMMIT runs, then the client sees an error)
+  const pre = `${OPS}/lostack.mjs`;
+  writeFileSync(pre, `import { createRequire } from "node:module"; const pg = createRequire(${JSON.stringify(RELAY_DIR + "/package.json")})("pg");
+const orig = pg.Client.prototype.query; let done = false;
+pg.Client.prototype.query = async function (...a) { if (!done && a[0] === "commit") { done = true; await orig.apply(this, a); throw new Error("Connection terminated unexpectedly (simulated lost acknowledgment)"); } return orig.apply(this, a); };`);
+  r = run("projectgrant", { NODE_OPTIONS: `--import ${pre}` });
+  t(r.code === 1 && /FAIL commit error/.test(r.out) && /the change IS persisted/.test(r.out) && /Reconcile/.test(r.out) && !/DONE ok/.test(r.out)
+    && (await grants("chatgpt")) === '["full-spectrum:participate","nautilus:participate"]',
+    "F3b: COMMIT persisted but acknowledgment lost -> exit 1, reports persisted, reconcile, no DONE ok", r.out.trim().split("\n").pop());
+  await q(`delete from agent_project_access where agent_id = 'chatgpt' and project_id = 'nautilus'`);
 
   // ---- F1: credential binding ----
   r = run("bridgeprovision", { AGENT_ID: "slack-bridge-nautilus", PROJECT: "nautilus", TOKEN_SHA256: H("prod"), GRANTED_BY: "t" });
