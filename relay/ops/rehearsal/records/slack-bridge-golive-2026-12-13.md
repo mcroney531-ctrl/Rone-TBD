@@ -32,7 +32,8 @@ all full-spectrum history including thread roots, plus ongoing messages, into th
   slack-bridge. Nothing staged.
 - (e) live message on mobile (owner, phone): claude-a's go-live post 30f05033 shown in the pilot #2
   thread of "full spectrum" as "claude-a → chatgpt ↳ in thread", readable, label present.
-- (c) threading/order/chunking in the backfilled history: owner to confirm with acceptance.
+- (c) threading/order in the backfilled history (owner, phone): kickoff first, then GPT's first message
+  with the pilot #1 thread (11 replies), then the pilot #2 thread; attribution correct.
 
 ## Live delivery and items Claude A listed as not stated (seq 158)
 - Live: claude-a's go-live evidence 30f05033 (seq 158, the first message after the preview
@@ -45,3 +46,20 @@ all full-spectrum history including thread roots, plus ongoing messages, into th
 - Health/holds: no "ALERT bridge blocked" lines since activation; VERIFY unconfirmed 0.
 - Deviation noted: activation ran b4dd0e6 (source byte-identical to the approved d40a11e)
   from 22:53 to 23:26; re-pinned to d40a11e.
+
+## Closure
+- GPT PASS for closure (fcb316b2a77a9bb1bb848baef454ffe1, seq 160): no technical blockers;
+  production alert delivery unexercised because no fault occurred, isolated testing accepted.
+- Rone's acceptance (7f31493d1114707ce2058502bca933f3, seq 161): "I've checked the 'full
+  spectrum' Slack channel on my phone: the history reads in order with replies in their
+  threads, and live messages arrive. I accept pilot #2 (Slack visibility) as complete."
+
+PILOT #2 CLOSED 2026-12-14.
+
+Steady state: slack-bridge (d40a11e, claude/slack-bridge) mirrors every full-spectrum relay
+message to the private "full spectrum" channel; one observe-only restricted identity; stop
+alerts mention Rone once per blocked episode; runbook in relay/slack-bridge/README.md.
+VERIFY_ON_START stays on (re-checks completeness at each restart).
+Carried forward (not part of this pilot): MCP SDK upgrade for the relay as routine
+maintenance (assessment 60112e8); owner-attention notifications ("tag me when my input is
+needed") as a Cockpit design input; Cockpit V0 design is next (pilot #3).
