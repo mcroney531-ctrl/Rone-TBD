@@ -161,3 +161,14 @@ nudge. Rone does nothing extra; the count comes from the relay and the agents' f
   the reasoning and the source), and the Cockpit check-in at 9 PM ET.
 - **Thu:** continuation; the cutaway HOLD decision and the SME packet as evidence and time permit.
   Steps 6–7 only with separate authorization.
+
+## G0 result (2026-12-14) — PASS
+Rone enabled a GitHub connector in ChatGPT. GPT, unassisted, reported: (a) main head 08c809f —
+correct; (b) PROBE.txt at 6eff3d5 including the random marker — exact match; (c) first line of
+src/engine.js at 08c809f — exact match; (d) branch head and the 08c809f..6eff3d5 comparison
+(1 file added) plus the commit patch: yes; full branch-history listing: not verified.
+GPT review label for the pilot: **source-verified at SHA**. Runtime and tests: not available to GPT.
+Open: the connector holds write permission; GPT operates read-only by its own rule, not
+enforced (Cockpit finding: repo access should be scoped by the system).
+Probe branch deletion from this session was refused by the git proxy (HTTP 403); left for Rone to
+delete in GitHub. Harmless: one text file, not on main.
