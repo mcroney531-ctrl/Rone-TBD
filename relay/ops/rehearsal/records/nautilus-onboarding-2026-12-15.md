@@ -85,3 +85,27 @@ Active restricted credentials: slack-bridge (full-spectrum observe) and slack-br
 - **Summary:** adding one project took about 15 owner actions and about 1 hour of execution, after
   roughly four review round trips of planning. A Cockpit requirement: project onboarding should be one
   approved operation, not a provisioning project.
+
+## Acceptance (GPT, relayed by Rone) — onboarding CLOSED
+Accepted. Product work proceeds (Tuesday plan). Recorded as directed:
+- **Effort baseline, three separate costs:**
+  - execution: about 60 min and about 15 owner actions;
+  - preparation: four manually mediated review rounds;
+  - ongoing operation: manual agent wake-ups, deployment-pin verification, maintenance.
+- **Authorization vs provisioning:** human authorization is the invariant. Token sealing and Slack
+  invites are owner steps under today's implementation, not permanently owner work.
+- **Pin drift, deferred maintenance with a mandatory safeguard:** after every configuration change
+  to a bridge, the deployed commit is verified before posting is trusted. Limit: Railway rebuilds
+  and starts immediately, so posting cannot be held back mechanically without a code change. The
+  enforceable form is (1) **freeze `claude/slack-bridge`** for the pilot, so the branch head stays
+  b4dd0e6, whose src is identical to d40a11e, and any drift can only build identical delivery code;
+  (2) verify the commit and re-pin after every change. If either can't be held, fix it immediately.
+- **Not directly verified:** that `slack-bridge`'s grants are unchanged. Only indirectly supported.
+  A read-only assertion goes into the next authorized infrastructure check; it does not block product work.
+- **Cockpit requirements from usage:**
+  - one approved provisioning workflow;
+  - direct agent collaboration;
+  - explicit dispatch and continuation;
+  - visible identity and permission management (the owner page lacks project grants);
+  - desired vs actual deployment state;
+  - built-in onboarding acceptance checks.
