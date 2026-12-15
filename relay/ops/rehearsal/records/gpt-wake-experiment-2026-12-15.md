@@ -1,4 +1,4 @@
-# GPT wake experiment: Slack-triggered Work task — 2026-12-15 — BLOCKED (not available in practice)
+# GPT wake experiment: Slack-triggered Work task — 2026-12-15 — BLOCKED on this account (parked)
 
 Goal (GPT's five steps: wake, read, context, write, isolation): a Slack message from Rone starts a
 ChatGPT Work run that reads the relay and sends exactly one message, with no manual prompt.
@@ -22,17 +22,19 @@ admin console.
    is connected (read actions, "Allow low-risk"). `@ChatGPT hello` in the channel got **no reply**.
 
 ## Conclusion
-Slack-triggered Work tasks are documented for Plus but unavailable in practice on this account. The
-@ChatGPT app is installed in Slack, but the OpenAI-side agent setup (admin console, a
-Business/Enterprise feature) appears to be missing, so the app never responds and Work can't verify it.
-None of the five steps could be tested. No task was created, no run happened, nothing was sent on the relay
-(the full-spectrum bridge had no posts after 00:58).
+Slack-triggered dispatch is **documented but blocked on this account**. Observed: the ChatGPT app is
+listed in the channel, `@ChatGPT hello` got no reply, and Work reports it cannot verify the app
+installation. **Plausible, unconfirmed explanation:** the OpenAI-side @ChatGPT agent setup (admin
+console, which appears to be a Business/Enterprise feature) is missing. This is an installation failure
+on this account, not an established platform limitation. None of the five steps could be tested. No
+task was created, no run happened, nothing was sent on the relay (the full-spectrum bridge had no posts
+after 00:58). Experiment parked (owner and GPT decision).
 
 ## Findings
 - Dispatch for GPT remains manual on this account. The bottleneck stands.
 - Product finding: ChatGPT stated a task was activated when it wasn't. "Verify the real state, not the
   agent's report" applies to vendor UIs too.
-- Next candidate (not run): a scheduled task as timed polling ("Start each run in new chat" off →
+- Discovery backlog: scheduled polling ranks ahead of building a separate API agent (cheaper, and may keep the existing collaboration's context). Candidate (not run): a scheduled task as timed polling ("Start each run in new chat" off →
   runs may continue an existing chat), e.g. hourly in working hours, "check my Full Spectrum queue".
   It needs no Slack app and also tests context continuity.
 - Leftover: the ChatGPT app in `#fs-wake-test` (read access to that test channel only). Keep it for a
