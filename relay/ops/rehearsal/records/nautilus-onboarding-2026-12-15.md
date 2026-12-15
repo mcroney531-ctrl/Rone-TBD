@@ -109,3 +109,10 @@ Accepted. Product work proceeds (Tuesday plan). Recorded as directed:
   - visible identity and permission management (the owner page lacks project grants);
   - desired vs actual deployment state;
   - built-in onboarding acceptance checks.
+
+## Pin-drift classification (GPT, final; no further review)
+- **Accepted temporary limitation:** Railway can rebuild from the branch head despite the deployment pin.
+- **Active safeguard (preventative):** `claude/slack-bridge` is frozen at b4dd0e6 (src code-equivalent
+  to d40a11e) for the whole pilot. Commit verification and re-pinning are secondary checks.
+- **Deferred maintenance:** reliable binding of deployments to a revision.
+- **Trigger for immediate remediation:** any need to modify the frozen branch.
