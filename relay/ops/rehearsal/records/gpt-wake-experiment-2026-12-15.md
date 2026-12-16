@@ -39,3 +39,9 @@ after 00:58). Experiment parked (owner and GPT decision).
   It needs no Slack app and also tests context continuity.
 - Leftover: the ChatGPT app in `#fs-wake-test` (read access to that test channel only). Keep it for a
   later retry, or remove it.
+
+## Note (2026-12-16)
+Rone reports ChatGPT's Chat and Work have since merged in his mobile app. The experiment above ran on
+the pre-merge UI (separate Work section and Scheduled list). Any retry of the Slack trigger or the
+scheduled-polling candidate should re-check where tasks are created and listed, and whether the
+"couldn't verify the Slack app installation" error persists.
