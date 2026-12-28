@@ -14,6 +14,7 @@ Started 2026-12-28 at Rone's request.
 - Meanwhile: batch each manual wake ("check the relay, handle everything, bring me decisions").
 
 ## Owner experience (Cockpit input)
+- **Own read-only window (Cockpit V0 candidate).** Custom view over the relay: what needs the owner first, collapsed threads with full transcript on demand, filters. Observe-only access, passkey sign-in; keep Slack for pings. Spec before any build.
 - See what needs the owner without reading threads; current revision and open findings at a glance.
 - Long threads scroll badly; keep the full transcript available but not as the only view.
 - Agents sharing screenshots, zips and packages (git or bucket reference; Drive link as a stopgap).
