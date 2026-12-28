@@ -77,3 +77,9 @@ both worked.
 - **Implication:** a woken agent is only as current as the relay state and handoffs. State v3 does not
   mention the Nautilus or Edge spike work.
 - Not yet tested: a real assignment, two assignments close together, duplicate handling.
+
+## First real triggered review (2026-12-28): PASS (owner-verified in Slack)
+Review request 40bc16db9ac807a766de82391b2b24b1; draft edge-spike#3 opened 18:37:21 UTC. GPT replied in
+the request's thread, "[REVIEW-RESULT] dispatch: github-triggered", verdict REVISE on the sitting 3
+steps at 56107e98, with no manual prompt to GPT. No GitHub comments or reviews on the PR at 18:41 UTC.
+Untested: duplicate suppression on a second trigger.
