@@ -45,3 +45,7 @@ Rone reports ChatGPT's Chat and Work have since merged in his mobile app. The ex
 the pre-merge UI (separate Work section and Scheduled list). Any retry of the Slack trigger or the
 scheduled-polling candidate should re-check where tasks are created and listed, and whether the
 "couldn't verify the Slack app installation" error persists.
+
+## Note (2026-12-28)
+Owner-verified: a direct message to the ChatGPT app in Slack ("Testing") also got no reply. The app
+responds neither to a channel mention nor to a DM. Cause still unconfirmed.
