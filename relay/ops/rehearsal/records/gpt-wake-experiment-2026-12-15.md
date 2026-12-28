@@ -65,3 +65,15 @@ the task ran at about 1:46 AM Eastern with no manual prompt (owner-verified run)
 design: the event payload omitted the base branch, so the base condition could not be met. No relay
 message, connector call or GitHub write (per the run's own report; no message reached full spectrum).
 Still untested: unattended relay read and write, and what context the run has.
+
+## GitHub pull request trigger, second run (2026-12-28): PASS
+edge-spike#2 (draft) opened 15:50:12 UTC; relay message da2bf4c4db1019244f5372a2b1a63beb at
+15:51:09 UTC (57 s), with no manual prompt. Relay read (get_project_context, state v3) and one write
+both worked.
+- **Context (the run's own report):** it had the wake-test discussion in its task chat and general
+  memory of the roles, but no independent memory of the latest full-spectrum decision. Project facts
+  came from relay state. Treat a triggered run as GPT working from canonical state, not as the main
+  conversation.
+- **Implication:** a woken agent is only as current as the relay state and handoffs. State v3 does not
+  mention the Nautilus or Edge spike work.
+- Not yet tested: a real assignment, two assignments close together, duplicate handling.
