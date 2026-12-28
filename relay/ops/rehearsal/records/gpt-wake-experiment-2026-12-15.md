@@ -49,3 +49,12 @@ scheduled-polling candidate should re-check where tasks are created and listed, 
 ## Note (2026-12-28)
 Owner-verified: a direct message to the ChatGPT app in Slack ("Testing") also got no reply. The app
 responds neither to a channel mention nor to a DM. Cause still unconfirmed.
+
+## Follow-up (2026-12-28)
+The installed Slack app's Help link (owner-verified) goes to OpenAI's admin guide, "Setting up and
+managing @ChatGPT in Slack and Microsoft Teams" (article 20001538). Search results over that guide and
+release notes (not read directly): an @ChatGPT agent is created in the OpenAI admin console, and
+@ChatGPT is announced for Business and Enterprise. No source found saying a Plus user can create one.
+No connect or sign-in option was found in the Slack app. **Likeliest explanation:** this app needs a
+Business/Enterprise workspace. Still not proven. An older "ChatGPT app for Slack" article mentions Plus
+users; it appears to describe a different, earlier app. Stop here unless OpenAI changes availability.
