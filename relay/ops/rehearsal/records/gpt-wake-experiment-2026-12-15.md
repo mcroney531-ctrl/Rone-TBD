@@ -58,3 +58,10 @@ release notes (not read directly): an @ChatGPT agent is created in the OpenAI ad
 No connect or sign-in option was found in the Slack app. **Likeliest explanation:** this app needs a
 Business/Enterprise workspace. Still not proven. An older "ChatGPT app for Slack" article mentions Plus
 users; it appears to describe a different, earlier app. Stop here unless OpenAI changes availability.
+
+## GitHub pull request trigger (2026-12-28): WAKE WORKS
+Task "PR Relay Wake Test" (saved, Active; owner-verified). Draft PR edge-spike#1 opened 06:45:51 UTC;
+the task ran at about 1:46 AM Eastern with no manual prompt (owner-verified run). The run stopped by
+design: the event payload omitted the base branch, so the base condition could not be met. No relay
+message, connector call or GitHub write (per the run's own report; no message reached full spectrum).
+Still untested: unattended relay read and write, and what context the run has.
