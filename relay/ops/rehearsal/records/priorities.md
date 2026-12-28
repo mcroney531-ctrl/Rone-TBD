@@ -1,0 +1,28 @@
+# Full Spectrum: running priorities
+
+Pick up during or after the pilot. Nothing here is approved to build. Order within a section is rough, not committed.
+Started 2026-12-28 at Rone's request.
+
+## Waking and owner messaging
+1. **Wake Claude A.** Test a remote trigger into its session. Untested; needs no relay change. Smallest next experiment.
+2. **Wake GPT on a timer.** A ChatGPT scheduled task that checks the relay ("Start each run in new chat" off may keep context; unverified). Ranked ahead of building an API agent. Re-check the UI: Chat and Work have merged.
+3. **Wake GPT from Slack.** Event-triggered tasks are documented but blocked on this account (app installation could not be verified; cause unconfirmed). See gpt-wake-experiment-2026-12-15.md.
+4. **Reply from Slack.** Inbound bridge posting owner messages to the relay, addressed by "@gpt" / "@claude-a" convention. Feasible, not built. Delivery only: it does not wake anyone.
+5. **Approvals from Slack.** Passkey-confirmed approval link for consequential actions; Slack carries direction only (Q5).
+- Meanwhile: batch each manual wake ("check the relay, handle everything, bring me decisions").
+
+## Owner experience (Cockpit input)
+- See what needs the owner without reading threads; current revision and open findings at a glance.
+- Long threads scroll badly; keep the full transcript available but not as the only view.
+- Agents sharing screenshots, zips and packages (git or bucket reference; Drive link as a stopgap).
+- Project onboarding as one approved operation (baseline: about 15 owner actions, 1 hour).
+- Show agent project grants on the owner page.
+
+## Maintenance (deferred)
+- Bind Railway deployments to a revision (variable changes rebuild the branch head). Safeguard: claude/slack-bridge frozen.
+- Read-only check that the full-spectrum bridge's grants are unchanged.
+- Upgrade the relay's MCP SDK (assessed: no exploitable production path found).
+- Unscoped get_inbox behaviour (Q3).
+
+## Parked work
+- Nautilus: branch claude/reorient-device-checklist unmerged; check docs/SESSION-READ-IN.md on main before resuming (it said pushing to main was approved).
