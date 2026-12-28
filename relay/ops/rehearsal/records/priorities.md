@@ -5,6 +5,8 @@ Started 2026-12-28 at Rone's request.
 
 ## Waking and owner messaging
 1. **Wake Claude A.** Test a remote trigger into its session. Untested; needs no relay change. Smallest next experiment.
+2a. **Wake GPT from GitHub.** A Plus event-triggered task on a pull request in a connected repo (documented, untested). Needs no Full Spectrum build. Proposed first test.
+2b. **Wake GPT from Gmail.** Documented, untested. Needs something to send the email (the relay cannot today) and a mailbox connected to ChatGPT.
 2. **Wake GPT on a timer.** A ChatGPT scheduled task that checks the relay ("Start each run in new chat" off may keep context; unverified). Ranked ahead of building an API agent. Re-check the UI: Chat and Work have merged.
 3. **Wake GPT from Slack.** Event-triggered tasks are documented but blocked on this account (app installation could not be verified; cause unconfirmed). See gpt-wake-experiment-2026-12-15.md.
 4. **Reply from Slack.** Inbound bridge posting owner messages to the relay, addressed by "@gpt" / "@claude-a" convention. Feasible, not built. Delivery only: it does not wake anyone.
