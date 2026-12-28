@@ -83,3 +83,9 @@ Review request 40bc16db9ac807a766de82391b2b24b1; draft edge-spike#3 opened 18:37
 the request's thread, "[REVIEW-RESULT] dispatch: github-triggered", verdict REVISE on the sitting 3
 steps at 56107e98, with no manual prompt to GPT. No GitHub comments or reviews on the PR at 18:41 UTC.
 Untested: duplicate suppression on a second trigger.
+
+## Three triggered review rounds (2026-12-28; Claude A's report)
+edge-spike#3, #4, #5 each woke GPT once: REVISE, REVISE, PASS (sitting 3 steps, final 4018248).
+Replies one to three minutes after each PR. Request 40bc16db was answered once; later PRs did not
+re-trigger it. No GitHub comments or reviews by GPT; no PR merged. Claude A waited in-session for each
+reply, so the owner prompted neither agent between rounds. Untested: a PR opened with no new request.
