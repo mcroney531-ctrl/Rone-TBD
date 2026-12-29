@@ -22,6 +22,7 @@ Started 2026-12-28 at Rone's request.
 - Show agent project grants on the owner page.
 
 ## Maintenance (deferred)
+- After the Edge spike: delete Railway project edge-spike-fixture (c3552ad5, temporary public test page, fixture-production-74c0fcce.up.railway.app).
 - Bind Railway deployments to a revision (variable changes rebuild the branch head). Safeguard: claude/slack-bridge frozen.
 - Read-only check that the full-spectrum bridge's grants are unchanged.
 - Upgrade the relay's MCP SDK (assessed: no exploitable production path found).
